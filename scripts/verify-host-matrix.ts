@@ -239,11 +239,24 @@ async function pool<T>(
   work: (i: T) => Promise<void>,
 ) {
   let next = 0;
+  let failure: { error: unknown } | undefined;
+  // Fail-fast Promise.all would settle on the first rejection while sibling
+  // cells still own live hosts inside the shared work dir; main() then
+  // removes that dir and process.exit()s, cutting their teardown short. So a
+  // failure only stops new cells from starting: every worker is drained, and
+  // the first error is rethrown once the whole pool has settled.
   await Promise.all(
     Array.from({ length: size }, async () => {
-      while (next < items.length) await work(items[next++] as T);
+      while (!failure && next < items.length) {
+        try {
+          await work(items[next++] as T);
+        } catch (error) {
+          failure ??= { error };
+        }
+      }
     }),
   );
+  if (failure) throw failure.error;
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +265,31 @@ async function pool<T>(
 
 type Iso = { work: string; node: string; realHome: string; profile: string };
 const WORK_MARKER = ".space-bus-host-matrix-work";
+
+/**
+ * Whether a run removes its work dir (0.2-3.6 GiB of installs, caches and
+ * baseline sources). Exit status is deliberately not an input: BLOCKED, FAIL
+ * and fatal runs persist their scrubbed evidence under .context/ before this
+ * is asked, so keeping the dir after them only strands disk. It is retained
+ * for `--keep`, for a dir this run does not own, and when no summary reached
+ * disk (the work dir is then the only record of what happened).
+ */
+function shouldRemoveWorkDir(input: {
+  keep: boolean;
+  own: boolean;
+  summaryPersisted: boolean;
+}): boolean {
+  return input.own && input.summaryPersisted && !input.keep;
+}
+
+/** True only for a work dir this tool created: name, location and marker. */
+function ownsWorkDir(work: string): boolean {
+  return (
+    basename(work).startsWith("space-bus-host-matrix-") &&
+    dirname(work) === realpathSync(tmpdir()) &&
+    existsSync(join(work, WORK_MARKER))
+  );
+}
 
 function makeIso(): Iso {
   const node = realpathSync(Bun.which("node") ?? "");
@@ -1306,6 +1344,7 @@ async function main(): Promise<number> {
   const durable = openDurable(iso, runId);
   log(`run ${runId} -> .context/u1-loader/${runId}/`);
   let exit = 1;
+  let summaryPersisted = false;
   try {
     const selfTest = await sandboxSelfTest(iso);
     log(`sandbox self-test: ${JSON.stringify(selfTest)}`);
@@ -1421,6 +1460,7 @@ async function main(): Promise<number> {
         "duplicate reference: v1 = same directory URL twice in plugin[]; v2 = two discovered plugin dirs, one plugin id",
       ],
     });
+    summaryPersisted = true;
     for (const v of versions) log(`${v.host} ${v.version}: ${v.verdict}`);
   } catch (e) {
     log(`fatal: ${(e as Error).message}`);
@@ -1430,15 +1470,13 @@ async function main(): Promise<number> {
         exit: 1,
         fatal: (e as Error).message.slice(0, 400),
       });
+      summaryPersisted = true;
     } catch {
       /* nothing more can be persisted */
     }
   } finally {
-    const own =
-      basename(iso.work).startsWith("space-bus-host-matrix-") &&
-      dirname(iso.work) === realpathSync(tmpdir()) &&
-      existsSync(join(iso.work, WORK_MARKER));
-    if (exit === 0 && !keep && own)
+    const own = ownsWorkDir(iso.work);
+    if (shouldRemoveWorkDir({ keep, own, summaryPersisted }))
       rmSync(iso.work, { recursive: true, force: true });
     else log(`work dir kept: ${basename(iso.work)}`);
   }
@@ -1457,10 +1495,13 @@ export {
   identify,
   inSandbox,
   makeIso,
+  ownsWorkDir,
   PINS,
+  pool,
   portOpen,
   sandboxSelfTest,
   sh,
+  shouldRemoveWorkDir,
   sleep,
   WORK_MARKER,
   waitFor,

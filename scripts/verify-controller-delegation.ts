@@ -87,12 +87,13 @@ import {
   inSandbox,
   type Json,
   makeIso,
+  ownsWorkDir,
   PINS,
   portOpen,
   sandboxSelfTest,
   sh,
+  shouldRemoveWorkDir,
   sleep,
-  WORK_MARKER,
 } from "./verify-host-matrix";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -2231,7 +2232,13 @@ export function finalizeOutcome(input: {
     exit,
     summaryPersisted: true,
     headline: `external: ${externalStatus}; managed: ${managedStatus}`,
-    removeWorkDir: (exit === 0 || exit === 3) && !keep && ownWorkDir,
+    // The summary is on disk, so any exit (BLOCKED, FAIL, invalid) may drop
+    // the work dir; only --keep or a dir this run does not own retains it.
+    removeWorkDir: shouldRemoveWorkDir({
+      keep,
+      own: ownWorkDir,
+      summaryPersisted: true,
+    }),
   };
 }
 
@@ -3310,10 +3317,7 @@ async function main(): Promise<number> {
         "the session-reader controls (known-present, valid-empty, refused-read-is-unreadable) are written but were not exercised against live hosts in this change",
       ],
     });
-  const own =
-    basename(iso.work).startsWith("space-bus-host-matrix-") &&
-    dirname(iso.work) === realpathSync(tmpdir()) &&
-    existsSync(join(iso.work, WORK_MARKER));
+  const own = ownsWorkDir(iso.work);
   const outcome = finalizeOutcome({
     exit,
     keep,
