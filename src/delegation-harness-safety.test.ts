@@ -1328,7 +1328,8 @@ describe("runTeardown: one failed cleanup never skips the rest or the summary", 
     expect(out.ok).toBe(false);
     expect(teardownOk(out.teardown)).toBe(false);
 
-    // invalid harness -> exit 1, summary still attempted, work dir retained
+    // invalid harness -> exit 1, summary still attempted; the persisted
+    // summary carries the teardown evidence, so the work dir is removed
     const summary = summarize({
       checks: [
         { name: "teardown", kind: "harness", mode: "external", ok: out.ok },
@@ -1351,7 +1352,7 @@ describe("runTeardown: one failed cleanup never skips the rest or the summary", 
     expect(summary.exit).toBe(1);
     expect(wrote).toBe(1);
     expect(outcome.summaryPersisted).toBe(true);
-    expect(outcome.removeWorkDir).toBe(false);
+    expect(outcome.removeWorkDir).toBe(true);
   });
 
   test("a leaked pid whose identity does not check out (recycled) is never signalled and invalidates the run", async () => {

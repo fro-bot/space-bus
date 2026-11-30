@@ -71,6 +71,7 @@ import {
   portOpen,
   sandboxSelfTest,
   sh,
+  shouldRemoveWorkDir,
   sleep,
   WORK_MARKER,
 } from "./verify-host-matrix";
@@ -868,6 +869,7 @@ async function main(): Promise<number> {
   const routingBad = checks.some((c) => c.kind === "routing" && !c.ok);
   const routingRan = checks.filter((c) => c.kind === "routing").length;
   if (exit !== 3) exit = harnessBad || routingRan < 3 ? 1 : routingBad ? 2 : 0;
+  let summaryPersisted = false;
   try {
     evidence.write("summary.json", {
       runId,
@@ -890,6 +892,7 @@ async function main(): Promise<number> {
         "no managed target, no guest, no bridge",
       ],
     });
+    summaryPersisted = true;
   } catch {
     log("could not persist summary");
     exit = 1;
@@ -899,7 +902,7 @@ async function main(): Promise<number> {
     basename(iso.work).startsWith("space-bus-host-matrix-") &&
     dirname(iso.work) === realpathSync(tmpdir()) &&
     existsSync(join(iso.work, WORK_MARKER));
-  if (exit === 0 && !keep && own)
+  if (shouldRemoveWorkDir({ keep, own, summaryPersisted }))
     rmSync(iso.work, { recursive: true, force: true });
   else log(`work dir kept: ${basename(iso.work)}`);
   return exit;

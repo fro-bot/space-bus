@@ -32,6 +32,7 @@ import {
   summarize,
   type V1Session,
 } from "../scripts/verify-controller-delegation";
+import { shouldRemoveWorkDir } from "../scripts/verify-host-matrix";
 
 const ok = <T>(value: T): Observation<T> => ({ ok: true, value });
 const bad = (reason: string): Observation<never> => ({ ok: false, reason });
@@ -1149,10 +1150,13 @@ describe("finalizeOutcome: a summary that cannot be persisted is a harness failu
       },
     );
 
+    // The scrubbed evidence is already on disk under .context/ by the time
+    // the work dir is judged, so a failed run must not strand 0.2-3.6 GiB of
+    // installs and caches in $TMPDIR.
     test.each([
       ["finding (exit 2)", 2],
       ["harness invalid (exit 1)", 1],
-    ])("%s: exit kept and the work dir is retained", (_n, exit) => {
+    ])("%s: exit kept and the owned work dir is still removed", (_n, exit) => {
       const r = finalizeOutcome({
         ...base,
         exit,
@@ -1160,7 +1164,7 @@ describe("finalizeOutcome: a summary that cannot be persisted is a harness failu
       });
       expect([r.exit, r.removeWorkDir, r.summaryPersisted]).toEqual([
         exit,
-        false,
+        true,
         true,
       ]);
     });
@@ -1257,7 +1261,7 @@ describe("finalizeOutcome: a summary that cannot be persisted is a harness failu
     });
   });
 
-  test("wiring: main() persists through finalizeOutcome after teardown, and no longer cleans up on exit alone", () => {
+  test("wiring: main() persists through finalizeOutcome after teardown", () => {
     const src = readFileSync(
       new URL("../scripts/verify-controller-delegation.ts", import.meta.url),
       "utf8",
@@ -1268,10 +1272,34 @@ describe("finalizeOutcome: a summary that cannot be persisted is a harness failu
     const finalize = src.indexOf("finalizeOutcome({");
     expect(teardown).toBeGreaterThan(0);
     expect(finalize).toBeGreaterThan(teardown);
-    expect(src).not.toMatch(/\(exit === 0 \|\| exit === 3\) && !keep && own\b/);
-    // the exit code and the cleanup decision both come from the outcome
+    // the exit code comes from the outcome; the cleanup decision is pinned
+    // behaviorally above (finalizeOutcome + shouldRemoveWorkDir), not by
+    // matching the text of the rmSync call.
     expect(src).toContain("exit = outcome.exit;");
-    expect(src).toContain("if (outcome.removeWorkDir) rmSync(iso.work");
+  });
+});
+
+describe("shouldRemoveWorkDir: the shared work-dir cleanup decision", () => {
+  const base = { keep: false, own: true, summaryPersisted: true };
+
+  // The exit status is deliberately not an input: BLOCKED, FAIL and fatal
+  // runs all persist their evidence under .context/ before this is asked.
+  test("an owned work dir is removed once the summary is on disk", () => {
+    expect(shouldRemoveWorkDir(base)).toBe(true);
+  });
+
+  test("--keep retains it", () => {
+    expect(shouldRemoveWorkDir({ ...base, keep: true })).toBe(false);
+  });
+
+  test("a work dir this run does not own is never removed", () => {
+    expect(shouldRemoveWorkDir({ ...base, own: false })).toBe(false);
+  });
+
+  test("it is retained when no summary was persisted: the work dir is then the only record", () => {
+    expect(shouldRemoveWorkDir({ ...base, summaryPersisted: false })).toBe(
+      false,
+    );
   });
 });
 

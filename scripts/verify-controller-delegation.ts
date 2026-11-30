@@ -91,6 +91,7 @@ import {
   portOpen,
   sandboxSelfTest,
   sh,
+  shouldRemoveWorkDir,
   sleep,
   WORK_MARKER,
 } from "./verify-host-matrix";
@@ -2231,7 +2232,13 @@ export function finalizeOutcome(input: {
     exit,
     summaryPersisted: true,
     headline: `external: ${externalStatus}; managed: ${managedStatus}`,
-    removeWorkDir: (exit === 0 || exit === 3) && !keep && ownWorkDir,
+    // The summary is on disk, so any exit (BLOCKED, FAIL, invalid) may drop
+    // the work dir; only --keep or a dir this run does not own retains it.
+    removeWorkDir: shouldRemoveWorkDir({
+      keep,
+      own: ownWorkDir,
+      summaryPersisted: true,
+    }),
   };
 }
 
