@@ -47,7 +47,6 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -55,7 +54,6 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -67,13 +65,13 @@ import {
   inSandbox,
   type Json,
   makeIso,
+  ownsWorkDir,
   PINS,
   portOpen,
   sandboxSelfTest,
   sh,
   shouldRemoveWorkDir,
   sleep,
-  WORK_MARKER,
 } from "./verify-host-matrix";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -336,6 +334,80 @@ type Check = {
   detail?: string;
 };
 
+type Gate = "proven" | "not-proven";
+
+/**
+ * One lifecycle for every outcome. A failed sandbox self-test is not an
+ * early return: it skips the flows (nothing starts) but still tears down and
+ * reaches `finalize`, so the exit-3 summary is written and the owned work dir
+ * is removed like any other run.
+ */
+export async function runRoutingLifecycle(steps: {
+  selfTest: () => Promise<boolean>;
+  flows: () => Promise<void>;
+  onFatal: () => void;
+  teardown: () => Promise<void>;
+  finalize: (gate: Gate) => number;
+}): Promise<number> {
+  let gate: Gate = "proven";
+  try {
+    if (await steps.selfTest()) await steps.flows();
+    else gate = "not-proven";
+  } catch {
+    steps.onFatal();
+  } finally {
+    await steps.teardown();
+  }
+  return steps.finalize(gate);
+}
+
+/**
+ * Derives the exit code, persists the summary, then removes the owned work
+ * dir. The dir goes only after the summary is on disk; with `--keep`, an
+ * unowned dir, or an unwritable summary it is retained and the run is
+ * harness-invalid (1).
+ */
+export function finalizeRouting(input: {
+  gate: Gate;
+  harnessBad: boolean;
+  routingBad: boolean;
+  routingRan: number;
+  keep: boolean;
+  own: boolean;
+  workName: string;
+  writeSummary: (exit: number) => void;
+  removeWorkDir: () => void;
+  log: (message: string) => void;
+}): number {
+  let exit =
+    input.gate === "not-proven"
+      ? 3
+      : input.harnessBad || input.routingRan < 3
+        ? 1
+        : input.routingBad
+          ? 2
+          : 0;
+  let summaryPersisted = false;
+  try {
+    input.writeSummary(exit);
+    summaryPersisted = true;
+  } catch {
+    input.log("could not persist summary");
+    exit = 1;
+  }
+  input.log(`exit ${exit}`);
+  if (
+    shouldRemoveWorkDir({
+      keep: input.keep,
+      own: input.own,
+      summaryPersisted,
+    })
+  )
+    input.removeWorkDir();
+  else input.log(`work dir kept: ${input.workName}`);
+  return exit;
+}
+
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
   const keep = argv.includes("--keep");
@@ -374,13 +446,12 @@ async function main(): Promise<number> {
     log(`${ok ? "ok  " : "FAIL"} [${kind}] ${name}`);
     return ok;
   };
-  let exit = 1;
   let host: { child: ChildProcess; bin: string; port: number } | undefined;
   let fixture: Awaited<ReturnType<typeof startFixture>> | undefined;
   const teardown: Record<string, unknown> = {};
   const replies: Array<Json> = [];
   const observedReplies = new Map<string, string>();
-  try {
+  const selfTest = async (): Promise<boolean> => {
     const self = await sandboxSelfTest(iso);
     log(`sandbox self-test ok=${self.ok}`);
     evidence.write("sandbox-selftest.json", self);
@@ -391,15 +462,16 @@ async function main(): Promise<number> {
         false,
         JSON.stringify(self.checks),
       );
-      exit = 3;
-      return exit;
+      return false;
     }
     check(
       "harness",
       "strict sandbox self-test (canaries, egress, positive controls)",
       true,
     );
-
+    return true;
+  };
+  const flows = async (): Promise<void> => {
     // ---- setup phase: pack + install (unsandboxed, network) -------------------
     const built = packCurrent(iso, source);
     const hostDir = join(iso.work, "hosts/controller");
@@ -839,9 +911,8 @@ async function main(): Promise<number> {
     await snapshotPlugins("after-sessions");
     evidence.write("plugin-state.json", states);
     evidence.write("replies.json", replies);
-  } catch {
-    check("harness", "fatal: routing harness failed", false);
-  } finally {
+  };
+  const teardownHosts = async (): Promise<void> => {
     if (host)
       teardown["controller"] = await stopOwned(host.child, host.bin, host.port);
     await fixture?.close();
@@ -864,48 +935,49 @@ async function main(): Promise<number> {
       tdOk,
       JSON.stringify(teardown),
     );
-  }
-  const harnessBad = checks.some((c) => c.kind === "harness" && !c.ok);
-  const routingBad = checks.some((c) => c.kind === "routing" && !c.ok);
-  const routingRan = checks.filter((c) => c.kind === "routing").length;
-  if (exit !== 3) exit = harnessBad || routingRan < 3 ? 1 : routingBad ? 2 : 0;
-  let summaryPersisted = false;
-  try {
-    evidence.write("summary.json", {
-      runId,
-      exit,
-      source,
-      meaning:
-        exit === 0
-          ? "every workspace routed to its own roster; controls valid"
-          : exit === 2
-            ? "harness valid; a workspace did NOT route to its own roster (finding)"
-            : exit === 3
-              ? "sandbox not proven; nothing started"
-              : "harness invalid or incomplete; routing NOT established",
-      checks,
-      teardown,
-      limitations: [
-        "macOS arm64 only",
-        "deterministic fixture model; plugin->host->adapter path only",
-        "uses bus_task's read-only unknown-project refusal as the owning-directory probe because the shared fixture only scripts bus_task/bus_wait/bus_result",
-        "no managed target, no guest, no bridge",
-      ],
-    });
-    summaryPersisted = true;
-  } catch {
-    log("could not persist summary");
-    exit = 1;
-  }
-  log(`exit ${exit}`);
-  const own =
-    basename(iso.work).startsWith("space-bus-host-matrix-") &&
-    dirname(iso.work) === realpathSync(tmpdir()) &&
-    existsSync(join(iso.work, WORK_MARKER));
-  if (shouldRemoveWorkDir({ keep, own, summaryPersisted }))
-    rmSync(iso.work, { recursive: true, force: true });
-  else log(`work dir kept: ${basename(iso.work)}`);
-  return exit;
+  };
+  return runRoutingLifecycle({
+    selfTest,
+    flows,
+    onFatal: () => {
+      check("harness", "fatal: routing harness failed", false);
+    },
+    teardown: teardownHosts,
+    finalize: (gate) =>
+      finalizeRouting({
+        gate,
+        harnessBad: checks.some((c) => c.kind === "harness" && !c.ok),
+        routingBad: checks.some((c) => c.kind === "routing" && !c.ok),
+        routingRan: checks.filter((c) => c.kind === "routing").length,
+        keep,
+        own: ownsWorkDir(iso.work),
+        workName: basename(iso.work),
+        removeWorkDir: () => rmSync(iso.work, { recursive: true, force: true }),
+        log,
+        writeSummary: (exit) =>
+          evidence.write("summary.json", {
+            runId,
+            exit,
+            source,
+            meaning:
+              exit === 0
+                ? "every workspace routed to its own roster; controls valid"
+                : exit === 2
+                  ? "harness valid; a workspace did NOT route to its own roster (finding)"
+                  : exit === 3
+                    ? "sandbox not proven; nothing started"
+                    : "harness invalid or incomplete; routing NOT established",
+            checks,
+            teardown,
+            limitations: [
+              "macOS arm64 only",
+              "deterministic fixture model; plugin->host->adapter path only",
+              "uses bus_task's read-only unknown-project refusal as the owning-directory probe because the shared fixture only scripts bus_task/bus_wait/bus_result",
+              "no managed target, no guest, no bridge",
+            ],
+          }),
+      }),
+  });
 }
 
 async function startFixture() {
