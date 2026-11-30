@@ -42,11 +42,15 @@ function makeScratchDir(prefix: string): string {
   return dir;
 }
 
-afterEach(() => {
-  rmSync(perTestConfigHome, { recursive: true, force: true });
+function removeScratchDirs(): void {
   for (const dir of scratchDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+afterEach(() => {
+  rmSync(perTestConfigHome, { recursive: true, force: true });
+  removeScratchDirs();
 });
 
 function makeRosterFile(): string {
@@ -316,18 +320,19 @@ describe("registry: error cases", () => {
   });
 });
 
-// Order-dependent by design: bun runs a file's tests in declaration order, so
-// the second test observes what afterEach did to the first test's fixture.
+// Self-contained (runs the same with `-t`): exercises the helper afterEach
+// calls, rather than relying on a previous test having left a fixture behind.
 describe("registry: scratch fixtures do not outlive their test", () => {
-  let probeDir = "";
+  test("removeScratchDirs removes every dir the helpers handed out", () => {
+    const dirs = [
+      dirname(makeRosterFile()),
+      makeScratchDir("space-bus-symlink-fixture-"),
+    ];
+    for (const dir of dirs) expect(existsSync(dir)).toBe(true);
 
-  test("creates a roster fixture", () => {
-    probeDir = dirname(makeRosterFile());
-    expect(existsSync(probeDir)).toBe(true);
-  });
+    removeScratchDirs();
 
-  test("the previous test's fixture dir was removed", () => {
-    expect(probeDir).not.toBe("");
-    expect(existsSync(probeDir)).toBe(false);
+    for (const dir of dirs) expect(existsSync(dir)).toBe(false);
+    expect(scratchDirs).toEqual([]);
   });
 });
