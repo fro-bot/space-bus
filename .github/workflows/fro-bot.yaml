@@ -403,7 +403,7 @@ jobs:
 
       - name: Run Fro Bot
         id: fro-bot-agent
-        uses: fro-bot/agent@31f36006a499833a423d99e123ddac58bcea847b # v0.153.0
+        uses: fro-bot/agent@1a2469535ec110391707ad664774b85b6cc7b0bb # v0.157.1
         env:
           OPENCODE_PROMPT_ARTIFACT: "true"
           TASK_PROMPT: >-
