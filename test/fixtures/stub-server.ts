@@ -2,7 +2,13 @@
  * Test-only stub OpenCode server for src/server.test.ts. Dependency-free
  * Bun script: binds 127.0.0.1 on the given --port (0 = OS-assigned), prints
  * the readiness line exactly like real `harness serve`, enforces Basic auth
- * via OPENCODE_SERVER_PASSWORD on GET /session, and runs until SIGTERM.
+ * via OPENCODE_SERVER_PASSWORD on GET /session, and runs until SIGTERM or
+ * until STUB_MAX_LIFETIME_MS (default 120000) elapses, whichever is first.
+ *
+ * The lifetime cap exists because server.ts spawns the managed daemon
+ * detached + unref'd: a test that is killed, or that dies before its
+ * discovery record carries an identity, has no way to stop it, and the stub
+ * would otherwise run forever under ppid 1. No test runs longer than 60 s.
  *
  * Not shipped: `files` in package.json whitelists dist/README/LICENSE only.
  */
@@ -54,6 +60,23 @@ if (!suppressReadinessLine) {
   // eslint-disable-next-line no-console
   console.log(`opencode server listening on http://127.0.0.1:${server.port}`);
 }
+
+const DEFAULT_MAX_LIFETIME_MS = 120_000;
+
+function parseMaxLifetimeMs(): number {
+  const parsed = Number(process.env["STUB_MAX_LIFETIME_MS"]);
+  return Number.isFinite(parsed) && parsed > 0
+    ? parsed
+    : DEFAULT_MAX_LIFETIME_MS;
+}
+
+// unref'd: the cap must never be the thing that keeps this process alive.
+// It deliberately fires even under STUB_IGNORE_SIGTERM, which models a
+// process that survives SIGTERM, not one that survives its own deadline.
+setTimeout(() => {
+  server.stop(true);
+  process.exit(0);
+}, parseMaxLifetimeMs()).unref();
 
 if (process.env["STUB_IGNORE_SIGTERM"] === "1") {
   // Registering a no-op handler is required to actually ignore SIGTERM —
