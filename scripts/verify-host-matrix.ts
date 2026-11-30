@@ -239,11 +239,24 @@ async function pool<T>(
   work: (i: T) => Promise<void>,
 ) {
   let next = 0;
+  let failure: { error: unknown } | undefined;
+  // Fail-fast Promise.all would settle on the first rejection while sibling
+  // cells still own live hosts inside the shared work dir; main() then
+  // removes that dir and process.exit()s, cutting their teardown short. So a
+  // failure only stops new cells from starting: every worker is drained, and
+  // the first error is rethrown once the whole pool has settled.
   await Promise.all(
     Array.from({ length: size }, async () => {
-      while (next < items.length) await work(items[next++] as T);
+      while (!failure && next < items.length) {
+        try {
+          await work(items[next++] as T);
+        } catch (error) {
+          failure ??= { error };
+        }
+      }
     }),
   );
+  if (failure) throw failure.error;
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +280,15 @@ function shouldRemoveWorkDir(input: {
   summaryPersisted: boolean;
 }): boolean {
   return input.own && input.summaryPersisted && !input.keep;
+}
+
+/** True only for a work dir this tool created: name, location and marker. */
+function ownsWorkDir(work: string): boolean {
+  return (
+    basename(work).startsWith("space-bus-host-matrix-") &&
+    dirname(work) === realpathSync(tmpdir()) &&
+    existsSync(join(work, WORK_MARKER))
+  );
 }
 
 function makeIso(): Iso {
@@ -1453,10 +1475,7 @@ async function main(): Promise<number> {
       /* nothing more can be persisted */
     }
   } finally {
-    const own =
-      basename(iso.work).startsWith("space-bus-host-matrix-") &&
-      dirname(iso.work) === realpathSync(tmpdir()) &&
-      existsSync(join(iso.work, WORK_MARKER));
+    const own = ownsWorkDir(iso.work);
     if (shouldRemoveWorkDir({ keep, own, summaryPersisted }))
       rmSync(iso.work, { recursive: true, force: true });
     else log(`work dir kept: ${basename(iso.work)}`);
@@ -1476,7 +1495,9 @@ export {
   identify,
   inSandbox,
   makeIso,
+  ownsWorkDir,
   PINS,
+  pool,
   portOpen,
   sandboxSelfTest,
   sh,

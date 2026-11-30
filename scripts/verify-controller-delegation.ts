@@ -87,13 +87,13 @@ import {
   inSandbox,
   type Json,
   makeIso,
+  ownsWorkDir,
   PINS,
   portOpen,
   sandboxSelfTest,
   sh,
   shouldRemoveWorkDir,
   sleep,
-  WORK_MARKER,
 } from "./verify-host-matrix";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -3317,10 +3317,7 @@ async function main(): Promise<number> {
         "the session-reader controls (known-present, valid-empty, refused-read-is-unreadable) are written but were not exercised against live hosts in this change",
       ],
     });
-  const own =
-    basename(iso.work).startsWith("space-bus-host-matrix-") &&
-    dirname(iso.work) === realpathSync(tmpdir()) &&
-    existsSync(join(iso.work, WORK_MARKER));
+  const own = ownsWorkDir(iso.work);
   const outcome = finalizeOutcome({
     exit,
     keep,
