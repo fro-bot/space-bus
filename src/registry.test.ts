@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   readRegistry,
   registerRoster,
@@ -31,12 +32,25 @@ beforeEach(() => {
   process.env["XDG_CONFIG_HOME"] = perTestConfigHome;
 });
 
+// Every scratch dir a test creates goes through makeScratchDir so afterEach
+// can remove it; bare mkdtempSync calls leaked hundreds of dirs into $TMPDIR.
+const scratchDirs: string[] = [];
+
+function makeScratchDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  scratchDirs.push(dir);
+  return dir;
+}
+
 afterEach(() => {
   rmSync(perTestConfigHome, { recursive: true, force: true });
+  for (const dir of scratchDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function makeRosterFile(): string {
-  const dir = mkdtempSync(join(tmpdir(), "space-bus-roster-fixture-"));
+  const dir = makeScratchDir("space-bus-roster-fixture-");
   const path = join(dir, "spacebus.json");
   writeFileSync(
     path,
@@ -232,7 +246,7 @@ describe("registry: error cases", () => {
 
   test("registering a symlinked roster path is rejected naming the path", () => {
     const rosterA = makeRosterFile();
-    const dir = mkdtempSync(join(tmpdir(), "space-bus-symlink-fixture-"));
+    const dir = makeScratchDir("space-bus-symlink-fixture-");
     const linkPath = join(dir, "spacebus-link.json");
     symlinkSync(rosterA, linkPath);
 
@@ -285,13 +299,13 @@ describe("registry: error cases", () => {
   });
 
   test("registering a directory path is rejected (not a regular file)", () => {
-    const dir = mkdtempSync(join(tmpdir(), "space-bus-dir-as-roster-"));
+    const dir = makeScratchDir("space-bus-dir-as-roster-");
     const result = registerRoster("dirtest", dir);
     expect(result.ok).toBe(false);
   });
 
   test("registering a non-roster JSON file is rejected by manifest validation", () => {
-    const dir = mkdtempSync(join(tmpdir(), "space-bus-nonroster-"));
+    const dir = makeScratchDir("space-bus-nonroster-");
     const path = join(dir, "notaroster.json");
     writeFileSync(path, JSON.stringify({ nonsense: true }));
     const result = registerRoster("nonroster", path);
@@ -299,5 +313,21 @@ describe("registry: error cases", () => {
     if (!result.ok) {
       expect(result.error).toContain("not a valid spacebus.json");
     }
+  });
+});
+
+// Order-dependent by design: bun runs a file's tests in declaration order, so
+// the second test observes what afterEach did to the first test's fixture.
+describe("registry: scratch fixtures do not outlive their test", () => {
+  let probeDir = "";
+
+  test("creates a roster fixture", () => {
+    probeDir = dirname(makeRosterFile());
+    expect(existsSync(probeDir)).toBe(true);
+  });
+
+  test("the previous test's fixture dir was removed", () => {
+    expect(probeDir).not.toBe("");
+    expect(existsSync(probeDir)).toBe(false);
   });
 });
