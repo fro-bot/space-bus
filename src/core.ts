@@ -105,12 +105,15 @@ function authHeader(credentials: Credentials): Record<string, string> {
   return { Authorization: `Basic ${token}` };
 }
 
+const API_REQUEST_TIMEOUT_MS = 30_000;
+
 async function api(
   baseUrl: string,
   credentials: Credentials,
   directory: string,
   path: string,
   init?: RequestInit,
+  timeoutMs = API_REQUEST_TIMEOUT_MS,
 ): Promise<{ res: Response; bodyText: string }> {
   try {
     const res = await fetch(`${baseUrl}${path}`, {
@@ -122,7 +125,9 @@ async function api(
         ...(init?.headers as Record<string, string> | undefined),
       },
       redirect: "error",
-      signal: AbortSignal.timeout(30_000),
+      signal: init?.signal
+        ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs),
     });
     const bodyText = await res.text().catch(() => "<unreadable body>");
     return { res, bodyText };
@@ -1319,6 +1324,16 @@ export async function snapshot(
 const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
 const DEFAULT_WAIT_POLL_INTERVAL_MS = 1_500;
 const DEFAULT_WAIT_CONCURRENCY = 4;
+// Idle-session evidence reads (history + status recheck) run beside the poll
+// loop (never blocking status/question polls), are capped by the remaining
+// wait budget, and never start once it is spent. This floor keeps a
+// tiny timeoutMs a real check: a local history read answers in milliseconds,
+// so the evidence phase may outlive the deadline by at most this much (the
+// status polls keep api()'s own 30s per-request bound).
+const EVIDENCE_MIN_BUDGET_MS = 500;
+// After one idle session is confirmed complete, other evidence reads still in
+// flight get this long to land before they are aborted.
+const EVIDENCE_SETTLE_MS = 250;
 
 const NEEDS_ATTENTION_STATES: SessionState[] = [
   "complete",
@@ -1327,8 +1342,24 @@ const NEEDS_ATTENTION_STATES: SessionState[] = [
   "not_found",
 ];
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** A cancellable one-shot timer; `promise` never settles once cancelled. */
+function startTimer(ms: number): {
+  promise: Promise<void>;
+  fired: () => boolean;
+  cancel: () => void;
+} {
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  let fired = false;
+  const promise = new Promise<void>((resolve) => {
+    handle = setTimeout(
+      () => {
+        fired = true;
+        resolve();
+      },
+      Math.max(0, ms),
+    );
+  });
+  return { promise, fired: () => fired, cancel: () => clearTimeout(handle) };
 }
 
 export type WaitResult = {
@@ -1410,6 +1441,144 @@ async function resolveWaitSessions(
   return { locationById, groupList: Array.from(groups.values()), lastKnown };
 }
 
+// --- turn evidence ----------------------------------------------------------
+// The host's session-status map reports an *idle* session as an absent entry
+// or {type:"idle"}, which is also exactly what a session looks like in the
+// window after prompt_async has answered 204 but before the host has
+// persisted the user message and started the turn. Idle therefore cannot
+// prove completion; bus_wait additionally requires the session's message
+// history to show a finished turn (host contract: an assistant message's
+// `parentID` is the user message it answers, and `finish: "tool-calls"` marks
+// an intermediate step of a still-looping turn). `time.completed` alone is not
+// enough: step cleanup stamps it too. The step must also record a real,
+// non-empty `finish` reason (the host's loop exit condition,
+// session/prompt.ts v1.17.13) or have stopped on an explicit error/abort
+// (`info.error`). A step that finished with a non-tool-calls reason but still
+// carries a tool part is not terminal either: the host keeps looping so the
+// tool results can be sent back, ignoring only provider-executed tools and
+// tool parts that cleanup marked `error` + `metadata.interrupted`. The one
+// exception is a terminal permission rejection / question dismissal, which
+// stops the loop with the error on the tool part alone (see
+// HOST_BLOCKING_TOOL_ERRORS).
+//
+// Idle status and history are read at different instants, so a candidate is
+// only confirmed by re-reading the status after its history read (see wait()).
+//
+// Known limit (session-only ids): a follow-up whose user message the host has
+// not yet persisted is indistinguishable from the previous finished turn. The
+// evidence closes that gap for new sessions (no history yet) and for any
+// follow-up whose user message is already visible, not before.
+type TurnEvidence = "finished" | "unfinished" | "unreadable";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+/** The host's "this step still needs a tool follow-up" test, applied to the
+ * latest assistant message's parts. */
+function hasPendingToolFollowUp(parts: readonly unknown[]): boolean {
+  return parts.some((part) => {
+    if (!isRecord(part) || part["type"] !== "tool") return false;
+    const metadata = part["metadata"];
+    if (isRecord(metadata) && metadata["providerExecuted"]) return false;
+    const state = part["state"];
+    if (!isRecord(state) || state["status"] !== "error") return true;
+    const stateMetadata = state["metadata"];
+    return !(isRecord(stateMetadata) && stateMetadata["interrupted"] === true);
+  });
+}
+
+// A rejected permission or dismissed question ends the host's loop with no
+// assistant-level error (session/processor.ts v1.17.13: failToolCall sets
+// `blocked` only for PermissionV1.RejectedError / Question.RejectedError, the
+// step returns "stop", and the runner goes idle). The wire carries nothing but
+// the tool part's `state.error` string, `errorMessage(error)`, which for those
+// two classes is the fixed `message` getter below; there is no type tag or
+// metadata. So the only available signal is exact equality with these host
+// strings. A corrected rejection ("...with the following feedback: ...") and a
+// rule denial do not block the loop and are deliberately not listed. Limits: a
+// host that rewords them (or a tool that throws the identical text) is
+// misjudged, in the safe direction for rewording (the wait times out, as
+// before); and the text is necessary, not sufficient, evidence: an idle status
+// re-read after the history read still has to confirm the loop ended.
+const HOST_BLOCKING_TOOL_ERRORS: ReadonlySet<string> = new Set([
+  "The user rejected permission to use this specific tool call.",
+  "The user dismissed this question",
+]);
+
+function endedOnHostRejection(parts: readonly unknown[]): boolean {
+  return parts.some((part) => {
+    if (!isRecord(part) || part["type"] !== "tool") return false;
+    const state = part["state"];
+    if (!isRecord(state) || state["status"] !== "error") return false;
+    const error = state["error"];
+    return typeof error === "string" && HOST_BLOCKING_TOOL_ERRORS.has(error);
+  });
+}
+
+function judgeTurn(messages: z.infer<typeof messageListSchema>): TurnEvidence {
+  const last = messages.at(-1);
+  if (last?.info.role !== "assistant") return "unfinished";
+
+  // Latest user message in the window. None in the window means the whole
+  // window is one long turn's assistant steps (any newer user message would
+  // sort after them and be in the window), so the parentID check is moot.
+  let latestUserId: string | undefined;
+  let sawUser = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.info.role === "user") {
+      sawUser = true;
+      latestUserId = m.info.id;
+      break;
+    }
+  }
+
+  const info: Record<string, unknown> = last.info;
+  if (
+    sawUser &&
+    (latestUserId === undefined || info["parentID"] !== latestUserId)
+  ) {
+    return "unfinished";
+  }
+  const time = info["time"];
+  const completed = isRecord(time) ? time["completed"] : undefined;
+  if (typeof completed !== "number") return "unfinished";
+  // `time.completed` is also stamped by step cleanup, so it proves nothing on
+  // its own. An ended turn records a real finish reason (the host's exit
+  // condition) or stopped on an explicit error/abort.
+  const finish = info["finish"];
+  if (info["error"]) return "finished";
+  if (typeof finish !== "string" || finish === "") return "unfinished";
+  if (endedOnHostRejection(last.parts)) return "finished";
+  if (finish === "tool-calls") return "unfinished";
+  return hasPendingToolFollowUp(last.parts) ? "unfinished" : "finished";
+}
+
+async function readTurnEvidence(
+  baseUrl: string,
+  credentials: Credentials,
+  directory: string,
+  sessionId: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<TurnEvidence> {
+  const { res, bodyText } = await api(
+    baseUrl,
+    credentials,
+    directory,
+    `/session/${encodeURIComponent(sessionId)}/message?limit=50`,
+    { signal },
+    timeoutMs,
+  );
+  if (!res.ok) return "unreadable";
+  try {
+    return judgeTurn(messageListSchema.parse(JSON.parse(bodyText)));
+  } catch {
+    return "unreadable";
+  }
+}
+
 export async function wait(
   sessionIds: string[],
   opts: CoreOpts & { timeoutMs?: number; pollIntervalMs?: number },
@@ -1434,10 +1603,52 @@ export async function wait(
     uniqueIds,
   );
 
-  async function pollGroup(group: {
-    directory: string;
-    sessionIds: string[];
-  }): Promise<void> {
+  type Candidate = { id: string; directory: string };
+
+  const setState = (
+    id: string,
+    state: SessionState,
+    extra?: Pick<SessionStateInfo, "pendingQuestion">,
+  ): void => {
+    lastKnown.set(id, {
+      sessionId: id,
+      project: locationById.get(id)?.project ?? "",
+      state,
+      resultAvailable: state === "complete",
+      ...extra,
+    });
+  };
+
+  // resolveWaitSessions seeds lastKnown for every id, so get() is always defined
+  const snapshotSessions = (): SessionStateInfo[] =>
+    // biome-ignore lint/style/noNonNullAssertion: invariant documented above
+    uniqueIds.map((id) => lastKnown.get(id)!);
+  const wakers = (sessions: SessionStateInfo[]): string[] =>
+    sessions
+      .filter((s) => NEEDS_ATTENTION_STATES.includes(s.state))
+      .map((s) => s.sessionId);
+
+  // A poll's observation of a session (blocked on a question, or busy) is
+  // newer than any evidence read that started before it, and outranks it.
+  // Each poll write bumps the session's counter; evidence captures the counter
+  // when it starts and commits nothing once it has moved. A poll that merely
+  // sees the session idle again writes nothing, so a slow read keeps its
+  // progress. A dropped read is not lost: the session is a candidate again on
+  // a later poll if it is still idle.
+  const observations = new Map<string, number>();
+  const observationsOf = (id: string): number => observations.get(id) ?? 0;
+  const observe = (
+    id: string,
+    state: SessionState,
+    extra?: Pick<SessionStateInfo, "pendingQuestion">,
+  ): void => {
+    observations.set(id, observationsOf(id) + 1);
+    setState(id, state, extra);
+  };
+
+  /** Phase 1: status + questions for one directory. Returns the sessions the
+   * status map reports idle: only *candidates* for completion. */
+  async function pollGroup(group: WaitGroup): Promise<Candidate[]> {
     const [statusRes, questionRes] = await Promise.all([
       api(baseUrl, credentials, group.directory, "/session/status"),
       api(baseUrl, credentials, group.directory, "/question"),
@@ -1445,49 +1656,194 @@ export async function wait(
     // A failed poll for this directory degrades gracefully: keep every
     // session in that group at its last-known state rather than throwing,
     // looping forever, or fabricating a state change.
-    if (!statusRes.res.ok) return;
+    if (!statusRes.res.ok) return [];
     let statusMap: z.infer<typeof sessionStatusMapSchema>;
     try {
       statusMap = sessionStatusMapSchema.parse(JSON.parse(statusRes.bodyText));
     } catch {
-      return;
+      return [];
     }
     const pendingBySession = parsePendingQuestions(questionRes);
+    const candidates: Candidate[] = [];
     for (const id of group.sessionIds) {
-      const entry = statusMap[id];
-      const busy = isStatusBusy(entry);
       const pendingQuestion = pendingBySession.get(id);
       const state = deriveSessionState({
-        busy,
+        busy: isStatusBusy(statusMap[id]),
         pendingQuestion,
         resolved: true,
       });
-      lastKnown.set(id, {
-        sessionId: id,
-        project: locationById.get(id)?.project ?? "",
-        state,
-        resultAvailable: state === "complete",
-        pendingQuestion,
-      });
+      if (state === "complete") {
+        candidates.push({ id, directory: group.directory });
+        continue;
+      }
+      observe(id, state, { pendingQuestion });
+    }
+    return candidates;
+  }
+
+  /** Phase 3: sample the status again, strictly after this session's history
+   * read, so a turn that started in between cannot be reported complete.
+   * Returns undefined when unconfirmed (never fabricates completion). */
+  async function recheckSession(
+    c: Candidate,
+    budgetEnd: number,
+    signal: AbortSignal,
+  ): Promise<"running" | "complete" | undefined> {
+    const remaining = budgetEnd - Date.now();
+    if (remaining <= 0 || signal.aborted) return undefined;
+    const { res, bodyText } = await api(
+      baseUrl,
+      credentials,
+      c.directory,
+      "/session/status",
+      { signal },
+      Math.min(API_REQUEST_TIMEOUT_MS, remaining),
+    );
+    if (!res.ok) return undefined;
+    try {
+      const statusMap = sessionStatusMapSchema.parse(JSON.parse(bodyText));
+      return isStatusBusy(statusMap[c.id]) ? "running" : "complete";
+    } catch {
+      return undefined;
     }
   }
 
-  while (true) {
-    await mapWithConcurrency(groupList, DEFAULT_WAIT_CONCURRENCY, pollGroup);
-    // resolveWaitSessions seeds lastKnown for every id, so get() is always defined
-    // biome-ignore lint/style/noNonNullAssertion: invariant documented above
-    const sessions = uniqueIds.map((id) => lastKnown.get(id)!);
-    const waker = sessions
-      .filter((s) => NEEDS_ATTENTION_STATES.includes(s.state))
-      .map((s) => s.sessionId);
-    if (waker.length > 0) {
-      return { ok: true, sessions, waker, timedOut: false };
+  // Evidence runs beside the poll loop, never inside it: status and question
+  // polling keep their cadence while idle candidates' histories are read, so a
+  // slow or hung history cannot hide a question that opens meanwhile. At most
+  // DEFAULT_WAIT_CONCURRENCY reads are outstanding, a read is never restarted
+  // while it is still in flight (a history slower than the poll interval keeps
+  // its progress), and every read stops when the wait returns.
+  const stop = new AbortController();
+  const inflight = new Map<string, Promise<void>>();
+  let pending: Candidate[] = [];
+  let cycle = 0;
+  let firstProbeEnd = deadline;
+  let closing = false;
+
+  const hasWaker = (): boolean => wakers(snapshotSessions()).length > 0;
+
+  // Evidence never starts past the wait deadline, with one exception: the
+  // first cycle may use EVIDENCE_MIN_BUDGET_MS (counted from when it starts)
+  // so a very short timeout is still a real check. Not renewed.
+  const evidenceEnd = (): number => (cycle === 1 ? firstProbeEnd : deadline);
+
+  /** Phases 2-3 for one candidate: history, then (only if it looks finished)
+   * a fresh status. Every request is capped by `budgetEnd`, none starts after
+   * it, and all stop when the wait returns. */
+  async function confirmCandidate(
+    c: Candidate,
+    budgetEnd: number,
+  ): Promise<void> {
+    const remaining = budgetEnd - Date.now();
+    if (remaining <= 0 || stop.signal.aborted) return;
+    const observed = observationsOf(c.id);
+    const verdict = await readTurnEvidence(
+      baseUrl,
+      credentials,
+      c.directory,
+      c.id,
+      Math.min(API_REQUEST_TIMEOUT_MS, remaining),
+      stop.signal,
+    );
+    if (observationsOf(c.id) !== observed) return; // a poll saw it since
+    if (verdict === "unfinished") setState(c.id, "running");
+    if (verdict !== "finished") return; // unreadable: keep last-known
+    const state = await recheckSession(c, budgetEnd, stop.signal);
+    if (state !== undefined && observationsOf(c.id) === observed) {
+      setState(c.id, state);
     }
-    if (Date.now() >= deadline) {
-      return { ok: true, sessions, waker: [], timedOut: true };
+  }
+
+  /** Starts reads for pending candidates while a worker slot is free. Called
+   * after each poll and whenever a read settles, so a long candidate list
+   * drains within one cycle when reads are fast. */
+  function pump(): void {
+    while (
+      !closing &&
+      inflight.size < DEFAULT_WAIT_CONCURRENCY &&
+      pending.length > 0 &&
+      Date.now() < evidenceEnd() &&
+      !hasWaker()
+    ) {
+      const c = pending.shift() as Candidate;
+      if (inflight.has(c.id)) continue;
+      inflight.set(
+        c.id,
+        confirmCandidate(c, evidenceEnd()).finally(() => {
+          inflight.delete(c.id);
+          pump();
+        }),
+      );
     }
-    const remaining = deadline - Date.now();
-    await sleep(Math.min(pollIntervalMs, Math.max(0, remaining)));
+  }
+
+  /** Waits for `ms`, or until `done()`, re-checking each time a read settles. */
+  async function waitUntil(ms: number, done: () => boolean): Promise<void> {
+    const timer = startTimer(ms);
+    try {
+      while (!timer.fired() && !done()) {
+        await Promise.race([timer.promise, ...inflight.values()]);
+      }
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  /** Once one idle session is confirmed complete, other reads still in flight
+   * get one EVIDENCE_SETTLE_MS (a single timer, not renewed) so a slow
+   * unrelated history cannot hold a finished session back. */
+  async function finish(
+    timedOut: boolean,
+  ): Promise<Extract<Result<WaitResult>, { ok: true }>> {
+    closing = true;
+    const anyComplete = snapshotSessions().some((s) => s.state === "complete");
+    if (anyComplete && inflight.size > 0) {
+      await waitUntil(EVIDENCE_SETTLE_MS, () => inflight.size === 0);
+    }
+    const sessions = snapshotSessions();
+    return { ok: true, sessions, waker: wakers(sessions), timedOut };
+  }
+
+  try {
+    while (true) {
+      cycle += 1;
+      const candidateLists = await mapWithConcurrency(
+        groupList,
+        DEFAULT_WAIT_CONCURRENCY,
+        pollGroup,
+      );
+
+      // A session already known to need attention (blocked, failed, not
+      // found) wakes the wait now; unrelated idle candidates are not worth
+      // any further history reads. They stay at their last-known state.
+      if (!hasWaker()) {
+        if (cycle === 1) {
+          firstProbeEnd = Math.max(
+            deadline,
+            Date.now() + EVIDENCE_MIN_BUDGET_MS,
+          );
+        }
+        pending = candidateLists.flat();
+        pump();
+        const remaining = Math.max(0, deadline - Date.now());
+        await waitUntil(Math.min(pollIntervalMs, remaining), hasWaker);
+      }
+
+      if (hasWaker()) return await finish(false);
+      if (Date.now() >= deadline) {
+        // Out of time: let the evidence already started finish its own bounded
+        // request (the first-probe allowance at most), then judge.
+        await waitUntil(
+          firstProbeEnd - Date.now(),
+          () => hasWaker() || inflight.size === 0,
+        );
+        return await finish(!hasWaker());
+      }
+    }
+  } finally {
+    closing = true;
+    stop.abort();
   }
 }
 
