@@ -1,5 +1,17 @@
 # @fro.bot/space-bus
 
+## 0.17.0
+
+### Minor Changes
+
+- 4bc955b: Breaking for direct importers: replace `await plugin(input)` with `await plugin.server(input)` for v1 hooks. The package root and `/server` now export the same plugin object for OpenCode v1 and v2. If OpenCode loads the plugin for you, no configuration change is needed.
+
+### Patch Changes
+
+- e0d7b10: `bus_wait` no longer reports a session complete in the window after `bus_task` was accepted but before the host started the turn. An idle session now also needs a finished turn in its message history: the latest assistant message answers the latest user message, has `time.completed` and a real non-empty `finish` reason (or stopped on an explicit error/abort), and (matching the host's prompt loop) does not still carry a tool call that needs a follow-up step. The one exception is a turn the host ended on a rejected permission or a dismissed question: OpenCode stops the loop and records the failure on the tool part alone, so a tool part whose `error` is exactly the host's rejection/dismissal message (OpenCode v1.17.13) counts as ended. Ordinary tool failures, corrected rejections and rule denials still need a model follow-up and keep the wait running. The status is read again after each session's history read, so a turn that starts in between is not reported complete. Unreadable history never counts as complete; the wait runs to its timeout instead. A follow-up whose user message the host has not yet persisted cannot be told apart from the previous finished turn.
+
+  History reads run beside the status and question polls, not inside them: a slow or hung history for one session never delays a question or failure on another, a read slower than the poll interval keeps running instead of restarting, and at most four reads are outstanding. They are capped by the wait's remaining time and never start after it is spent; only the first cycle may use a one-time 500 ms allowance past the deadline, so a very short `timeoutMs` still checks once. A blocked, failed or not-found session wakes the wait without waiting for any history read, and once one idle session is confirmed complete the other in-flight reads get 250 ms more before they are aborted; sessions left unconfirmed either way report `running`. This guarantee is specific to `bus_wait`: `bus_result` still decides from the busy flag alone.
+
 ## 0.16.0
 
 ### Minor Changes
