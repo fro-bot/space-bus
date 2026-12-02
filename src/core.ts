@@ -1324,8 +1324,9 @@ export async function snapshot(
 const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
 const DEFAULT_WAIT_POLL_INTERVAL_MS = 1_500;
 const DEFAULT_WAIT_CONCURRENCY = 4;
-// Idle-session evidence reads (history + status recheck) are capped by the
-// remaining wait budget and never start once it is spent. This floor keeps a
+// Idle-session evidence reads (history + status recheck) run beside the poll
+// loop (never blocking status/question polls), are capped by the remaining
+// wait budget, and never start once it is spent. This floor keeps a
 // tiny timeoutMs a real check: a local history read answers in milliseconds,
 // so the evidence phase may outlive the deadline by at most this much (the
 // status polls keep api()'s own 30s per-request bound).
@@ -1341,8 +1342,24 @@ const NEEDS_ATTENTION_STATES: SessionState[] = [
   "not_found",
 ];
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** A cancellable one-shot timer; `promise` never settles once cancelled. */
+function startTimer(ms: number): {
+  promise: Promise<void>;
+  fired: () => boolean;
+  cancel: () => void;
+} {
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  let fired = false;
+  const promise = new Promise<void>((resolve) => {
+    handle = setTimeout(
+      () => {
+        fired = true;
+        resolve();
+      },
+      Math.max(0, ms),
+    );
+  });
+  return { promise, fired: () => fired, cancel: () => clearTimeout(handle) };
 }
 
 export type WaitResult = {
@@ -1439,7 +1456,10 @@ async function resolveWaitSessions(
 // (`info.error`). A step that finished with a non-tool-calls reason but still
 // carries a tool part is not terminal either: the host keeps looping so the
 // tool results can be sent back, ignoring only provider-executed tools and
-// tool parts that cleanup marked `error` + `metadata.interrupted`.
+// tool parts that cleanup marked `error` + `metadata.interrupted`. The one
+// exception is a terminal permission rejection / question dismissal, which
+// stops the loop with the error on the tool part alone (see
+// HOST_BLOCKING_TOOL_ERRORS).
 //
 // Idle status and history are read at different instants, so a candidate is
 // only confirmed by re-reading the status after its history read (see wait()).
@@ -1465,6 +1485,34 @@ function hasPendingToolFollowUp(parts: readonly unknown[]): boolean {
     if (!isRecord(state) || state["status"] !== "error") return true;
     const stateMetadata = state["metadata"];
     return !(isRecord(stateMetadata) && stateMetadata["interrupted"] === true);
+  });
+}
+
+// A rejected permission or dismissed question ends the host's loop with no
+// assistant-level error (session/processor.ts v1.17.13: failToolCall sets
+// `blocked` only for PermissionV1.RejectedError / Question.RejectedError, the
+// step returns "stop", and the runner goes idle). The wire carries nothing but
+// the tool part's `state.error` string, `errorMessage(error)`, which for those
+// two classes is the fixed `message` getter below; there is no type tag or
+// metadata. So the only available signal is exact equality with these host
+// strings. A corrected rejection ("...with the following feedback: ...") and a
+// rule denial do not block the loop and are deliberately not listed. Limits: a
+// host that rewords them (or a tool that throws the identical text) is
+// misjudged, in the safe direction for rewording (the wait times out, as
+// before); and the text is necessary, not sufficient, evidence: an idle status
+// re-read after the history read still has to confirm the loop ended.
+const HOST_BLOCKING_TOOL_ERRORS: ReadonlySet<string> = new Set([
+  "The user rejected permission to use this specific tool call.",
+  "The user dismissed this question",
+]);
+
+function endedOnHostRejection(parts: readonly unknown[]): boolean {
+  return parts.some((part) => {
+    if (!isRecord(part) || part["type"] !== "tool") return false;
+    const state = part["state"];
+    if (!isRecord(state) || state["status"] !== "error") return false;
+    const error = state["error"];
+    return typeof error === "string" && HOST_BLOCKING_TOOL_ERRORS.has(error);
   });
 }
 
@@ -1501,9 +1549,9 @@ function judgeTurn(messages: z.infer<typeof messageListSchema>): TurnEvidence {
   // condition) or stopped on an explicit error/abort.
   const finish = info["finish"];
   if (info["error"]) return "finished";
-  if (typeof finish !== "string" || finish === "" || finish === "tool-calls") {
-    return "unfinished";
-  }
+  if (typeof finish !== "string" || finish === "") return "unfinished";
+  if (endedOnHostRejection(last.parts)) return "finished";
+  if (finish === "tool-calls") return "unfinished";
   return hasPendingToolFollowUp(last.parts) ? "unfinished" : "finished";
 }
 
@@ -1642,93 +1690,138 @@ export async function wait(
     }
   }
 
+  // Evidence runs beside the poll loop, never inside it: status and question
+  // polling keep their cadence while idle candidates' histories are read, so a
+  // slow or hung history cannot hide a question that opens meanwhile. At most
+  // DEFAULT_WAIT_CONCURRENCY reads are outstanding, a read is never restarted
+  // while it is still in flight (a history slower than the poll interval keeps
+  // its progress), and every read stops when the wait returns.
+  const stop = new AbortController();
+  const inflight = new Map<string, Promise<void>>();
+  let pending: Candidate[] = [];
+  let cycle = 0;
+  let firstProbeEnd = deadline;
+  let closing = false;
+
+  const hasWaker = (): boolean => wakers(snapshotSessions()).length > 0;
+
+  // Evidence never starts past the wait deadline, with one exception: the
+  // first cycle may use EVIDENCE_MIN_BUDGET_MS (counted from when it starts)
+  // so a very short timeout is still a real check. Not renewed.
+  const evidenceEnd = (): number => (cycle === 1 ? firstProbeEnd : deadline);
+
   /** Phases 2-3 for one candidate: history, then (only if it looks finished)
    * a fresh status. Every request is capped by `budgetEnd`, none starts after
-   * it, and all stop when `signal` aborts. Returns true when it confirmed
-   * completion. */
+   * it, and all stop when the wait returns. */
   async function confirmCandidate(
     c: Candidate,
     budgetEnd: number,
-    signal: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<void> {
     const remaining = budgetEnd - Date.now();
-    if (remaining <= 0 || signal.aborted) return false;
+    if (remaining <= 0 || stop.signal.aborted) return;
     const verdict = await readTurnEvidence(
       baseUrl,
       credentials,
       c.directory,
       c.id,
       Math.min(API_REQUEST_TIMEOUT_MS, remaining),
-      signal,
+      stop.signal,
     );
     if (verdict === "unfinished") setState(c.id, "running");
-    if (verdict !== "finished") return false; // unreadable: keep last-known
-    const state = await recheckSession(c, budgetEnd, signal);
-    if (state === undefined) return false;
-    setState(c.id, state);
-    return state === "complete";
+    if (verdict !== "finished") return; // unreadable: keep last-known
+    const state = await recheckSession(c, budgetEnd, stop.signal);
+    if (state !== undefined) setState(c.id, state);
   }
 
-  /** Confirms idle candidates through a bounded pool. Once one is confirmed
-   * complete the rest get only EVIDENCE_SETTLE_MS more, so a slow unrelated
-   * history cannot hold a finished session back; their requests are aborted
-   * and unstarted ones skipped (they stay at their last-known state). */
-  async function confirmCandidates(
-    candidates: Candidate[],
-    budgetEnd: number,
-  ): Promise<void> {
-    const stop = new AbortController();
-    let settleTimer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await mapWithConcurrency(
-        candidates,
-        DEFAULT_WAIT_CONCURRENCY,
-        async (c) => {
-          const confirmed = await confirmCandidate(c, budgetEnd, stop.signal);
-          if (confirmed && settleTimer === undefined) {
-            settleTimer = setTimeout(() => stop.abort(), EVIDENCE_SETTLE_MS);
-          }
-        },
+  /** Starts reads for pending candidates while a worker slot is free. Called
+   * after each poll and whenever a read settles, so a long candidate list
+   * drains within one cycle when reads are fast. */
+  function pump(): void {
+    while (
+      !closing &&
+      inflight.size < DEFAULT_WAIT_CONCURRENCY &&
+      pending.length > 0 &&
+      Date.now() < evidenceEnd() &&
+      !hasWaker()
+    ) {
+      const c = pending.shift() as Candidate;
+      if (inflight.has(c.id)) continue;
+      inflight.set(
+        c.id,
+        confirmCandidate(c, evidenceEnd()).finally(() => {
+          inflight.delete(c.id);
+          pump();
+        }),
       );
-    } finally {
-      clearTimeout(settleTimer);
     }
   }
 
-  let cycle = 0;
-  while (true) {
-    cycle += 1;
-    const candidateLists = await mapWithConcurrency(
-      groupList,
-      DEFAULT_WAIT_CONCURRENCY,
-      pollGroup,
-    );
-
-    // A session already known to need attention (blocked, failed, not found)
-    // wakes the wait now; unrelated idle candidates are not worth any
-    // further history reads. They stay at their last-known state.
-    if (wakers(snapshotSessions()).length === 0) {
-      // Evidence never runs past the wait deadline, with one exception: the
-      // first cycle's evidence phase may use EVIDENCE_MIN_BUDGET_MS (counted
-      // from when it starts) so a very short timeout is still a real check.
-      // The allowance is not renewed: later cycles stop at the deadline.
-      const budgetEnd =
-        cycle === 1
-          ? Math.max(deadline, Date.now() + EVIDENCE_MIN_BUDGET_MS)
-          : deadline;
-      await confirmCandidates(candidateLists.flat(), budgetEnd);
+  /** Waits for `ms`, or until `done()`, re-checking each time a read settles. */
+  async function waitUntil(ms: number, done: () => boolean): Promise<void> {
+    const timer = startTimer(ms);
+    try {
+      while (!timer.fired() && !done()) {
+        await Promise.race([timer.promise, ...inflight.values()]);
+      }
+    } finally {
+      timer.cancel();
     }
+  }
 
+  /** Once one idle session is confirmed complete, other reads still in flight
+   * get one EVIDENCE_SETTLE_MS (a single timer, not renewed) so a slow
+   * unrelated history cannot hold a finished session back. */
+  async function finish(
+    timedOut: boolean,
+  ): Promise<Extract<Result<WaitResult>, { ok: true }>> {
+    closing = true;
+    const anyComplete = snapshotSessions().some((s) => s.state === "complete");
+    if (anyComplete && inflight.size > 0) {
+      await waitUntil(EVIDENCE_SETTLE_MS, () => inflight.size === 0);
+    }
     const sessions = snapshotSessions();
-    const waker = wakers(sessions);
-    if (waker.length > 0) {
-      return { ok: true, sessions, waker, timedOut: false };
+    return { ok: true, sessions, waker: wakers(sessions), timedOut };
+  }
+
+  try {
+    while (true) {
+      cycle += 1;
+      const candidateLists = await mapWithConcurrency(
+        groupList,
+        DEFAULT_WAIT_CONCURRENCY,
+        pollGroup,
+      );
+
+      // A session already known to need attention (blocked, failed, not
+      // found) wakes the wait now; unrelated idle candidates are not worth
+      // any further history reads. They stay at their last-known state.
+      if (!hasWaker()) {
+        if (cycle === 1) {
+          firstProbeEnd = Math.max(
+            deadline,
+            Date.now() + EVIDENCE_MIN_BUDGET_MS,
+          );
+        }
+        pending = candidateLists.flat();
+        pump();
+        const remaining = Math.max(0, deadline - Date.now());
+        await waitUntil(Math.min(pollIntervalMs, remaining), hasWaker);
+      }
+
+      if (hasWaker()) return await finish(false);
+      if (Date.now() >= deadline) {
+        // Out of time: let the evidence already started finish its own bounded
+        // request (the first-probe allowance at most), then judge.
+        await waitUntil(
+          firstProbeEnd - Date.now(),
+          () => hasWaker() || inflight.size === 0,
+        );
+        return await finish(!hasWaker());
+      }
     }
-    if (Date.now() >= deadline) {
-      return { ok: true, sessions, waker: [], timedOut: true };
-    }
-    const remaining = deadline - Date.now();
-    await sleep(Math.min(pollIntervalMs, Math.max(0, remaining)));
+  } finally {
+    closing = true;
+    stop.abort();
   }
 }
 

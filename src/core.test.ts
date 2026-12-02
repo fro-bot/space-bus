@@ -1974,6 +1974,160 @@ describe("wait()", () => {
         expect(stateOf(res, "ses_tool")).toBe("complete");
       });
 
+      // Host v1.17.13 (session/processor.ts failToolCall): a rejected
+      // permission or dismissed question marks the turn blocked, so the loop
+      // stops with no assistant-level error. The only thing on the wire is the
+      // tool part's `state.error` string (errorMessage(error)); there is no
+      // type tag. The two blocking messages are fixed strings.
+      const REJECTED_PERMISSION =
+        "The user rejected permission to use this specific tool call.";
+      const DISMISSED_QUESTION = "The user dismissed this question";
+      const rejectedTool = (error: unknown) =>
+        toolPart({
+          status: "error",
+          input: {},
+          error,
+          time: { start: 1, end: 2 },
+        });
+
+      describe("a terminal permission rejection or question dismissal ends the turn", () => {
+        test.each([
+          ["rejected permission", REJECTED_PERMISSION],
+          ["dismissed question", DISMISSED_QUESTION],
+        ])(
+          "%s with finish tool-calls and no assistant error",
+          async (_l, msg) => {
+            globalThis.fetch = makeWaitFetch({
+              sessionDirs: { ses_tool: dirA },
+              statuses: {},
+              messages: {
+                ses_tool: turnWithTool(rejectedTool(msg), {
+                  finish: "tool-calls",
+                }),
+              },
+            });
+            const res = await callWait(["ses_tool"], FAST);
+            expect(res.ok).toBe(true);
+            if (!res.ok) return;
+            expect(res.timedOut).toBe(false);
+            expect(res.waker).toEqual(["ses_tool"]);
+            expect(stateOf(res, "ses_tool")).toBe("complete");
+          },
+        );
+
+        test("also when the provider reported a non-tool-calls finish", async () => {
+          globalThis.fetch = makeWaitFetch({
+            sessionDirs: { ses_tool: dirA },
+            statuses: {},
+            messages: {
+              ses_tool: turnWithTool(rejectedTool(REJECTED_PERMISSION), {
+                finish: "stop",
+              }),
+            },
+          });
+          const res = await callWait(["ses_tool"], FAST);
+          expect(stateOf(res, "ses_tool")).toBe("complete");
+        });
+
+        test("alongside a completed sibling tool in the same step", async () => {
+          const messages = turnWithTool(rejectedTool(REJECTED_PERMISSION), {
+            finish: "tool-calls",
+          }) as Array<{ parts: unknown[] }>;
+          messages[1]?.parts.push(toolPart({ status: "completed" }));
+          globalThis.fetch = makeWaitFetch({
+            sessionDirs: { ses_tool: dirA },
+            statuses: {},
+            messages: { ses_tool: messages },
+          });
+          const res = await callWait(["ses_tool"], FAST);
+          expect(stateOf(res, "ses_tool")).toBe("complete");
+        });
+
+        test("still needs a finish reason and a completed timestamp", async () => {
+          const noFinish = turnWithTool(rejectedTool(REJECTED_PERMISSION), {});
+          globalThis.fetch = makeWaitFetch({
+            sessionDirs: { ses_tool: dirA },
+            statuses: {},
+            messages: { ses_tool: noFinish },
+          });
+          const res = await callWait(["ses_tool"], FAST);
+          expect(res.ok && res.timedOut).toBe(true);
+          expect(stateOf(res, "ses_tool")).toBe("running");
+        });
+      });
+
+      describe("ordinary tool failures still need a model follow-up", () => {
+        test.each([
+          ["a plain failure", "ENOENT: no such file or directory"],
+          [
+            "a corrected rejection (feedback does not block the loop)",
+            `${REJECTED_PERMISSION.slice(0, -1)} with the following feedback: use rg`,
+          ],
+          [
+            "a rule denial (does not block the loop)",
+            "The user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules []",
+          ],
+          [
+            "a tool message that merely quotes the rejection text",
+            `bash failed: ${REJECTED_PERMISSION} (output from the script)`,
+          ],
+          [
+            "the rejection text with different casing",
+            REJECTED_PERMISSION.toUpperCase(),
+          ],
+          ["a non-string error", { message: REJECTED_PERMISSION }],
+        ])("%s stays running", async (_l, error) => {
+          globalThis.fetch = makeWaitFetch({
+            sessionDirs: { ses_tool: dirA },
+            statuses: {},
+            messages: {
+              ses_tool: turnWithTool(rejectedTool(error), {
+                finish: "tool-calls",
+              }),
+            },
+          });
+          const res = await callWait(["ses_tool"], FAST);
+          expect(res.ok).toBe(true);
+          if (!res.ok) return;
+          expect(res.timedOut).toBe(true);
+          expect(res.waker).toEqual([]);
+          expect(stateOf(res, "ses_tool")).toBe("running");
+        });
+
+        test("the rejection text outside an error-state tool part is not evidence", async () => {
+          globalThis.fetch = makeWaitFetch({
+            sessionDirs: { ses_tool: dirA },
+            statuses: {},
+            messages: {
+              ses_tool: turnWithTool(
+                toolPart({ status: "completed", output: REJECTED_PERMISSION }),
+                { finish: "tool-calls" },
+              ),
+            },
+          });
+          const res = await callWait(["ses_tool"], FAST);
+          expect(res.ok && res.timedOut).toBe(true);
+        });
+
+        test("a rejection from an earlier step does not end a later tool step", async () => {
+          const earlier = turnWithTool(rejectedTool(REJECTED_PERMISSION), {
+            finish: "tool-calls",
+          }) as unknown[];
+          const later = assistantMsg("a2", "u1", {
+            completed: 5,
+            finish: "tool-calls",
+          }) as { parts: unknown[] };
+          later.parts = [toolPart({ status: "error", error: "boom" })];
+          globalThis.fetch = makeWaitFetch({
+            sessionDirs: { ses_tool: dirA },
+            statuses: {},
+            messages: { ses_tool: [...earlier, later] },
+          });
+          const res = await callWait(["ses_tool"], FAST);
+          expect(res.ok && res.timedOut).toBe(true);
+        });
+      });
+
       test("completes once the follow-up step ends without a tool call", async () => {
         const messages = turnWithTool(toolPart({ status: "completed" }));
         const polled = pollScripted(
@@ -2015,7 +2169,11 @@ describe("wait()", () => {
         base: typeof fetch,
         hangs: (url: string) => boolean = () => true,
       ) {
-        const state = { started: 0, release: [] as Array<() => void> };
+        const state = {
+          started: 0,
+          aborted: 0,
+          release: [] as Array<() => void>,
+        };
         const wrapped = (async (
           input: string | URL | Request,
           init?: RequestInit,
@@ -2027,8 +2185,10 @@ describe("wait()", () => {
           state.started += 1;
           return new Promise<Response>((resolve, reject) => {
             const signal = init?.signal;
-            const abort = () =>
+            const abort = () => {
+              state.aborted += 1;
               reject(new DOMException("aborted", "AbortError"));
+            };
             if (signal?.aborted) return abort();
             signal?.addEventListener("abort", abort, { once: true });
             state.release.push(() => resolve(new Response("[]")));
@@ -2149,6 +2309,120 @@ describe("wait()", () => {
         expect(stateOf(res, "ses_idle_0")).toBe("running");
       });
 
+      test("a question that opens after another session's history read hung wakes before the deadline", async () => {
+        const questions: Record<
+          string,
+          { id: string; sessionID: string; questions: unknown[] }
+        > = {};
+        const polled = pollScripted(
+          makeWaitFetch({
+            sessionDirs: { ses_a: dirA, ses_b: dirB },
+            statuses: { ses_b: { type: "busy" } },
+            questions,
+          }),
+          (n) => {
+            // poll 1 saw no question; B asks one by poll 3
+            if (n === 3) {
+              questions["q1"] = {
+                id: "q1",
+                sessionID: "ses_b",
+                questions: [{ question: "pick", options: [{ label: "a" }] }],
+              };
+            }
+          },
+        );
+        const hung = hangingHistory(polled.fetch, (url) =>
+          url.includes("ses_a"),
+        );
+        globalThis.fetch = hung.fetch;
+        const t0 = Date.now();
+        const out = await guarded(
+          callWait(["ses_a", "ses_b"], {
+            timeoutMs: 20_000,
+            pollIntervalMs: 10,
+          }),
+          hung.state.release,
+        );
+        expect(out.stuck).toBe(false);
+        expect(Date.now() - t0).toBeLessThan(2000);
+        const res = out.value;
+        expect(res?.ok).toBe(true);
+        if (!res?.ok) return;
+        expect(res.timedOut).toBe(false);
+        expect(res.waker).toEqual(["ses_b"]);
+        expect(stateOf(res, "ses_b")).toBe("blocked");
+        expect(stateOf(res, "ses_a")).toBe("running");
+        // The one read for A was neither restarted per poll nor left behind.
+        expect(hung.state.started).toBe(1);
+        expect(hung.state.aborted).toBe(1);
+      });
+
+      test("a history slower than the poll interval keeps its progress and still completes", async () => {
+        const base = makeWaitFetch({
+          sessionDirs: { ses_slow: dirA },
+          statuses: {},
+        });
+        let historyReads = 0;
+        const polled = pollScripted(
+          (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/message?")) {
+              historyReads += 1;
+              await new Promise((r) => setTimeout(r, 80));
+            }
+            return base(input, init);
+          }) as unknown as typeof fetch,
+          () => undefined,
+        );
+        globalThis.fetch = polled.fetch;
+        const res = await callWait(["ses_slow"], {
+          timeoutMs: 5000,
+          pollIntervalMs: 10,
+        });
+        expect(res.ok).toBe(true);
+        if (!res.ok) return;
+        expect(res.timedOut).toBe(false);
+        expect(stateOf(res, "ses_slow")).toBe("complete");
+        // One read, not one per poll; status kept being polled meanwhile.
+        expect(historyReads).toBe(1);
+        expect(polled.polls()).toBeGreaterThan(2);
+      });
+
+      test("outstanding history reads never exceed the worker pool across polls", async () => {
+        const sessionDirs = manyIdle(100, dirA);
+        const base = makeWaitFetch({
+          sessionDirs,
+          statuses: {},
+          messages: Object.fromEntries(
+            Object.keys(sessionDirs).map((id) => [id, []]),
+          ),
+        });
+        let live = 0;
+        let peak = 0;
+        globalThis.fetch = (async (
+          input: string | URL | Request,
+          init?: RequestInit,
+        ) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (!url.includes("/message?")) return base(input, init);
+          live += 1;
+          peak = Math.max(peak, live);
+          try {
+            await new Promise((r) => setTimeout(r, 40));
+            return await base(input, init);
+          } finally {
+            live -= 1;
+          }
+        }) as unknown as typeof fetch;
+        const res = await callWait(Object.keys(sessionDirs), {
+          timeoutMs: 400,
+          pollIntervalMs: 5,
+        });
+        expect(res.ok && res.timedOut).toBe(true);
+        expect(peak).toBeGreaterThan(0);
+        expect(peak).toBeLessThanOrEqual(4);
+      });
+
       test("the minimum evidence budget is a first-probe allowance: later cycles never start reads past the deadline", async () => {
         // Fake clock: each /session/status poll costs 300ms; every idle
         // candidate is unfinished, so the wait cycles until its deadline.
@@ -2185,6 +2459,63 @@ describe("wait()", () => {
         // is past the deadline: that final cycle must read nothing.
         expect(historyStarts.length).toBeGreaterThan(0);
         expect(Math.max(...historyStarts)).toBeLessThan(t0 + TIMEOUT);
+      });
+
+      test("once one session is confirmed, a read that lands within the settle window still counts", async () => {
+        const base = makeWaitFetch({
+          sessionDirs: { ses_fast: dirA, ses_near: dirA, ses_far: dirA },
+          statuses: {},
+        });
+        const hung = hangingHistory(
+          (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("ses_near") && url.includes("/message?")) {
+              await new Promise((r) => setTimeout(r, 80));
+            }
+            return base(input, init);
+          }) as unknown as typeof fetch,
+          (url) => url.includes("ses_far"),
+        );
+        globalThis.fetch = hung.fetch;
+        const out = await guarded(
+          callWait(["ses_fast", "ses_near", "ses_far"], {
+            timeoutMs: 20_000,
+            pollIntervalMs: 10,
+          }),
+          hung.state.release,
+        );
+        expect(out.stuck).toBe(false);
+        const res = out.value;
+        expect(res?.ok).toBe(true);
+        if (!res?.ok) return;
+        expect(res.waker).toEqual(["ses_fast", "ses_near"]);
+        expect(stateOf(res, "ses_far")).toBe("running");
+        expect(hung.state.aborted).toBe(1);
+      });
+
+      test("a very short timeout waits out a slow first history read (one-time allowance)", async () => {
+        const base = makeWaitFetch({
+          sessionDirs: { ses_done: dirA },
+          statuses: {},
+        });
+        globalThis.fetch = (async (
+          input: string | URL | Request,
+          init?: RequestInit,
+        ) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/message?")) {
+            await new Promise((r) => setTimeout(r, 60));
+          }
+          return base(input, init);
+        }) as unknown as typeof fetch;
+        const res = await callWait(["ses_done"], {
+          timeoutMs: 1,
+          pollIntervalMs: 1,
+        });
+        expect(res.ok).toBe(true);
+        if (!res.ok) return;
+        expect(res.timedOut).toBe(false);
+        expect(stateOf(res, "ses_done")).toBe("complete");
       });
 
       test("a very short timeout still gets a real check of a finished session", async () => {
