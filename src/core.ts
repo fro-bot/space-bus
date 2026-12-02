@@ -1410,6 +1410,79 @@ async function resolveWaitSessions(
   return { locationById, groupList: Array.from(groups.values()), lastKnown };
 }
 
+// --- turn evidence ----------------------------------------------------------
+// The host's session-status map reports an *idle* session as an absent entry
+// or {type:"idle"}, which is also exactly what a session looks like in the
+// window after prompt_async has answered 204 but before the host has
+// persisted the user message and started the turn. Idle therefore cannot
+// prove completion; bus_wait additionally requires the session's message
+// history to show a finished turn (host contract: an assistant message's
+// `parentID` is the user message it answers, `time.completed` is set once
+// the step ends, and `finish: "tool-calls"` marks an intermediate step of a
+// still-looping turn).
+//
+// Known limit (session-only ids): a follow-up whose user message the host has
+// not yet persisted is indistinguishable from the previous finished turn. The
+// evidence closes that gap for new sessions (no history yet) and for any
+// follow-up whose user message is already visible, not before.
+type TurnEvidence = "finished" | "unfinished" | "unreadable";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function judgeTurn(messages: z.infer<typeof messageListSchema>): TurnEvidence {
+  const last = messages.at(-1);
+  if (last?.info.role !== "assistant") return "unfinished";
+
+  // Latest user message in the window. None in the window means the whole
+  // window is one long turn's assistant steps (any newer user message would
+  // sort after them and be in the window), so the parentID check is moot.
+  let latestUserId: string | undefined;
+  let sawUser = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.info.role === "user") {
+      sawUser = true;
+      latestUserId = m.info.id;
+      break;
+    }
+  }
+
+  const info: Record<string, unknown> = last.info;
+  if (
+    sawUser &&
+    (latestUserId === undefined || info["parentID"] !== latestUserId)
+  ) {
+    return "unfinished";
+  }
+  const time = info["time"];
+  const completed = isRecord(time) ? time["completed"] : undefined;
+  if (typeof completed !== "number") return "unfinished";
+  if (info["finish"] === "tool-calls") return "unfinished";
+  return "finished";
+}
+
+async function readTurnEvidence(
+  baseUrl: string,
+  credentials: Credentials,
+  directory: string,
+  sessionId: string,
+): Promise<TurnEvidence> {
+  const { res, bodyText } = await api(
+    baseUrl,
+    credentials,
+    directory,
+    `/session/${encodeURIComponent(sessionId)}/message?limit=50`,
+  );
+  if (!res.ok) return "unreadable";
+  try {
+    return judgeTurn(messageListSchema.parse(JSON.parse(bodyText)));
+  } catch {
+    return "unreadable";
+  }
+}
+
 export async function wait(
   sessionIds: string[],
   opts: CoreOpts & { timeoutMs?: number; pollIntervalMs?: number },
@@ -1453,6 +1526,7 @@ export async function wait(
       return;
     }
     const pendingBySession = parsePendingQuestions(questionRes);
+    const idle: string[] = [];
     for (const id of group.sessionIds) {
       const entry = statusMap[id];
       const busy = isStatusBusy(entry);
@@ -1462,14 +1536,38 @@ export async function wait(
         pendingQuestion,
         resolved: true,
       });
+      if (state === "complete") {
+        // Idle is only a candidate: confirm a finished turn below.
+        idle.push(id);
+        continue;
+      }
       lastKnown.set(id, {
         sessionId: id,
         project: locationById.get(id)?.project ?? "",
         state,
-        resultAvailable: state === "complete",
+        resultAvailable: false,
         pendingQuestion,
       });
     }
+
+    await mapWithConcurrency(idle, DEFAULT_WAIT_CONCURRENCY, async (id) => {
+      const evidence = await readTurnEvidence(
+        baseUrl,
+        credentials,
+        group.directory,
+        id,
+      );
+      // Unreadable evidence degrades like a failed poll: keep the last-known
+      // state rather than fabricating completion.
+      if (evidence === "unreadable") return;
+      const finished = evidence === "finished";
+      lastKnown.set(id, {
+        sessionId: id,
+        project: locationById.get(id)?.project ?? "",
+        state: finished ? "complete" : "running",
+        resultAvailable: finished,
+      });
+    });
   }
 
   while (true) {

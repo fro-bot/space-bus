@@ -1088,7 +1088,60 @@ describe("wait()", () => {
       string,
       { id: string; sessionID: string; questions: unknown[] }
     >;
+    /** Per-session /message body. Omitted sessions default to a finished
+     * turn so pre-existing idle->complete scenarios keep their meaning. A
+     * raw body models an unreadable read; a function is evaluated per read
+     * so a test can script the turn's progression. */
+    messages?: Record<
+      string,
+      unknown[] | { raw: string; status: number } | (() => unknown[])
+    >;
   };
+
+  const finishedTurn = (id = "u1"): unknown[] => [
+    { info: { id, role: "user" }, parts: [{ type: "text", text: "go" }] },
+    assistantMsg(`a_${id}`, id, { completed: 2, finish: "stop" }),
+  ];
+
+  function assistantMsg(
+    id: string,
+    parentID: string,
+    extra: { completed?: number; finish?: string; error?: unknown } = {},
+  ): unknown {
+    return {
+      info: {
+        id,
+        role: "assistant",
+        parentID,
+        time: {
+          created: 1,
+          ...(extra.completed !== undefined
+            ? { completed: extra.completed }
+            : {}),
+        },
+        ...(extra.finish !== undefined ? { finish: extra.finish } : {}),
+        ...(extra.error !== undefined ? { error: extra.error } : {}),
+      },
+      parts: [{ type: "text", text: "reply" }],
+    };
+  }
+
+  function waitFetchMessagesResponse(
+    opts: WaitFetchOpts,
+    path: string,
+  ): Response {
+    const id = decodeURIComponent(
+      path.slice("/session/".length, path.indexOf("/message?")),
+    );
+    const scripted = opts.messages?.[id];
+    if (scripted && !Array.isArray(scripted) && "raw" in scripted) {
+      return new Response(scripted.raw, { status: scripted.status });
+    }
+    const body = typeof scripted === "function" ? scripted() : scripted;
+    return new Response(JSON.stringify(body ?? finishedTurn()), {
+      status: 200,
+    });
+  }
 
   function waitFetchSessionResponse(
     opts: WaitFetchOpts,
@@ -1105,25 +1158,28 @@ describe("wait()", () => {
   /** Mutable in-test session registry: sessionId -> owning directory, plus
    * mutable status/question maps so tests (esp. the real-elapsed transition
    * test) can flip state mid-wait via setTimeout. */
+  function waitFetchRoute(opts: WaitFetchOpts, path: string): Response {
+    if (path === "/session/status") {
+      return new Response(JSON.stringify(opts.statuses), { status: 200 });
+    }
+    if (path === "/question") {
+      return new Response(JSON.stringify(Object.values(opts.questions ?? {})), {
+        status: 200,
+      });
+    }
+    if (path.startsWith("/session/") && path.includes("/message?")) {
+      return waitFetchMessagesResponse(opts, path);
+    }
+    if (path.startsWith("/session/") && !path.includes("?")) {
+      return waitFetchSessionResponse(opts, path);
+    }
+    return new Response(JSON.stringify([]), { status: 404 });
+  }
+
   function makeWaitFetch(opts: WaitFetchOpts): typeof fetch {
     return (async (input: string | URL | Request) => {
       const url = typeof input === "string" ? input : input.toString();
-      const path = url.replace("http://127.0.0.1:4096", "");
-      if (path === "/session/status") {
-        return new Response(JSON.stringify(opts.statuses), { status: 200 });
-      }
-      if (path === "/question") {
-        return new Response(
-          JSON.stringify(Object.values(opts.questions ?? {})),
-          {
-            status: 200,
-          },
-        );
-      }
-      if (path.startsWith("/session/") && !path.includes("?")) {
-        return waitFetchSessionResponse(opts, path);
-      }
-      return new Response(JSON.stringify([]), { status: 404 });
+      return waitFetchRoute(opts, url.replace("http://127.0.0.1:4096", ""));
     }) as unknown as typeof fetch;
   }
 
@@ -1436,6 +1492,250 @@ describe("wait()", () => {
     expect(waitRes.sessions.find((s) => s.sessionId === "ses_2")?.state).toBe(
       status2.state,
     );
+  });
+
+  describe("dispatched-turn evidence (idle is not proof of completion)", () => {
+    const FAST = { timeoutMs: 120, pollIntervalMs: 10 };
+
+    function stateOf(
+      res: Awaited<ReturnType<typeof callWait>>,
+      id: string,
+    ): string | undefined {
+      if (!res.ok) return undefined;
+      return res.sessions.find((s) => s.sessionId === id)?.state;
+    }
+
+    /** Wraps a fetch so a test can mutate fixtures on the Nth
+     * /session/status poll (1-based) — deterministic, no wall-clock flips. */
+    function pollScripted(
+      base: typeof fetch,
+      onPoll: (n: number) => unknown,
+    ): { fetch: typeof fetch; polls: () => number } {
+      let n = 0;
+      const wrapped = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/session/status")) {
+          n += 1;
+          onPoll(n);
+        }
+        return base(input);
+      }) as unknown as typeof fetch;
+      return { fetch: wrapped, polls: () => n };
+    }
+
+    test("accepted dispatch: absent/idle before the turn starts -> running, then busy, then genuine completion", async () => {
+      // Scripted by /session/status poll count so the progression is
+      // deterministic: the 204 from prompt_async has been returned, but the
+      // host has not yet persisted the user message (polls 1-2), runs the
+      // turn (3-4, partial assistant, then idle-but-unfinished), and only
+      // finishes at poll 6.
+      const statuses: Record<string, { type: string }> = {};
+      const messages: unknown[] = [];
+      const user = { info: { id: "u1", role: "user" }, parts: [] };
+      const script: Record<number, () => void> = {
+        2: () => messages.push(user),
+        3: () => {
+          statuses["ses_new"] = { type: "busy" };
+          messages.push(assistantMsg("a1", "u1", {}));
+        },
+        4: () => delete statuses["ses_new"], // idle, assistant still partial
+        6: () => {
+          messages.splice(
+            0,
+            messages.length,
+            user,
+            assistantMsg("a1", "u1", { completed: 9, finish: "stop" }),
+          );
+        },
+      };
+      const polled = pollScripted(
+        makeWaitFetch({
+          sessionDirs: { ses_new: dirA },
+          statuses,
+          messages: { ses_new: () => messages },
+        }),
+        (n) => script[n]?.(),
+      );
+      globalThis.fetch = polled.fetch;
+
+      const res = await callWait(["ses_new"], {
+        timeoutMs: 2000,
+        pollIntervalMs: 5,
+      });
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.timedOut).toBe(false);
+      expect(stateOf(res, "ses_new")).toBe("complete");
+      // Never woke on the idle polls 1, 2, 4 or the busy poll 3, 5.
+      expect(polled.polls()).toBe(6);
+    });
+
+    test("already-finished session completes on the first poll without ever being observed busy", async () => {
+      const polled = pollScripted(
+        makeWaitFetch({
+          sessionDirs: { ses_done: dirA },
+          statuses: {},
+          // multi-step turn: tool-call step then the terminal step
+          messages: {
+            ses_done: [
+              { info: { id: "u1", role: "user" }, parts: [] },
+              assistantMsg("a1", "u1", { completed: 2, finish: "tool-calls" }),
+              assistantMsg("a2", "u1", { completed: 3, finish: "stop" }),
+            ],
+          },
+        }),
+        () => undefined,
+      );
+      globalThis.fetch = polled.fetch;
+      const res = await callWait(["ses_done"], FAST);
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.timedOut).toBe(false);
+      expect(stateOf(res, "ses_done")).toBe("complete");
+      expect(res.sessions[0]?.resultAvailable).toBe(true);
+      expect(polled.polls()).toBe(1);
+    });
+
+    test("aborted/errored terminal assistant still counts as an ended turn (matches status())", async () => {
+      globalThis.fetch = makeWaitFetch({
+        sessionDirs: { ses_err: dirA },
+        statuses: {},
+        messages: {
+          ses_err: [
+            { info: { id: "u1", role: "user" }, parts: [] },
+            assistantMsg("a1", "u1", {
+              completed: 2,
+              error: { name: "MessageAbortedError" },
+            }),
+          ],
+        },
+      });
+      const res = await callWait(["ses_err"], FAST);
+      expect(stateOf(res, "ses_err")).toBe("complete");
+    });
+
+    test("a session with no messages yet is not complete (timeout, bounded)", async () => {
+      globalThis.fetch = makeWaitFetch({
+        sessionDirs: { ses_1: dirA },
+        statuses: {},
+        messages: { ses_1: [] },
+      });
+      const res = await callWait(["ses_1"], FAST);
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.timedOut).toBe(true);
+      expect(res.waker).toEqual([]);
+      expect(stateOf(res, "ses_1")).toBe("running");
+      expect(res.sessions[0]?.resultAvailable).toBe(false);
+    });
+
+    test("stale assistant reply from an earlier turn does not complete newer work", async () => {
+      globalThis.fetch = makeWaitFetch({
+        sessionDirs: { ses_follow: dirA, ses_reordered: dirA },
+        statuses: {},
+        messages: {
+          // follow-up user message persisted, new reply not started
+          ses_follow: [
+            ...finishedTurn("u1"),
+            { info: { id: "u2", role: "user" }, parts: [] },
+          ],
+          // an earlier turn's reply sorts last but belongs to u1, not u2
+          ses_reordered: [
+            ...finishedTurn("u1"),
+            { info: { id: "u2", role: "user" }, parts: [] },
+            assistantMsg("a_late", "u1", { completed: 5, finish: "stop" }),
+          ],
+        },
+      });
+      const res = await callWait(["ses_follow", "ses_reordered"], FAST);
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.timedOut).toBe(true);
+      expect(res.waker).toEqual([]);
+      expect(stateOf(res, "ses_follow")).toBe("running");
+      expect(stateOf(res, "ses_reordered")).toBe("running");
+    });
+
+    test("partial or mid-loop assistant is not complete", async () => {
+      globalThis.fetch = makeWaitFetch({
+        sessionDirs: { ses_partial: dirA, ses_midloop: dirA },
+        statuses: {},
+        messages: {
+          ses_partial: [
+            { info: { id: "u1", role: "user" }, parts: [] },
+            assistantMsg("a1", "u1", {}),
+          ],
+          ses_midloop: [
+            { info: { id: "u1", role: "user" }, parts: [] },
+            assistantMsg("a1", "u1", { completed: 2, finish: "tool-calls" }),
+          ],
+        },
+      });
+      const res = await callWait(["ses_partial", "ses_midloop"], FAST);
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.timedOut).toBe(true);
+      expect(res.sessions.map((s) => s.state)).toEqual(["running", "running"]);
+    });
+
+    test("unreadable evidence never fabricates completion", async () => {
+      globalThis.fetch = makeWaitFetch({
+        sessionDirs: { ses_500: dirA, ses_junk: dirA, ses_shape: dirA },
+        statuses: {},
+        messages: {
+          ses_500: { raw: "boom", status: 500 },
+          ses_junk: { raw: "not json", status: 200 },
+          ses_shape: { raw: JSON.stringify({ nope: true }), status: 200 },
+        },
+      });
+      const res = await callWait(["ses_500", "ses_junk", "ses_shape"], FAST);
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.timedOut).toBe(true);
+      expect(res.waker).toEqual([]);
+      expect(res.sessions.every((s) => s.state === "running")).toBe(true);
+    });
+
+    test("blocked on a question wakes without needing turn evidence", async () => {
+      globalThis.fetch = makeWaitFetch({
+        sessionDirs: { ses_q: dirA },
+        statuses: {},
+        questions: {
+          q1: {
+            id: "q1",
+            sessionID: "ses_q",
+            questions: [{ question: "pick", options: [{ label: "a" }] }],
+          },
+        },
+        messages: { ses_q: [] },
+      });
+      const res = await callWait(["ses_q"], FAST);
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.waker).toEqual(["ses_q"]);
+      expect(stateOf(res, "ses_q")).toBe("blocked");
+    });
+
+    test("multi-session: only the session with finished-turn evidence wakes the wait", async () => {
+      globalThis.fetch = makeWaitFetch({
+        sessionDirs: { ses_a: dirA, ses_b: dirB, ses_c: dirA },
+        statuses: { ses_c: { type: "busy" } },
+        messages: {
+          ses_a: [],
+          ses_b: finishedTurn("u7"),
+          ses_c: finishedTurn("u1"),
+        },
+      });
+      const res = await callWait(["ses_a", "ses_b", "ses_c"], FAST);
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.timedOut).toBe(false);
+      expect(res.waker).toEqual(["ses_b"]);
+      expect(stateOf(res, "ses_a")).toBe("running");
+      expect(stateOf(res, "ses_b")).toBe("complete");
+      // busy wins over any finished evidence from a prior turn
+      expect(stateOf(res, "ses_c")).toBe("running");
+    });
   });
 });
 

@@ -5,6 +5,21 @@ import { join } from "node:path";
 import { registerRoster } from "../registry";
 import { makeBusWait } from "./bus_wait";
 
+// An idle session only counts as complete with evidence of a finished turn.
+const FINISHED_TURN = [
+  { info: { id: "u1", role: "user" }, parts: [] },
+  {
+    info: {
+      id: "a1",
+      role: "assistant",
+      parentID: "u1",
+      time: { created: 1, completed: 2 },
+      finish: "stop",
+    },
+    parts: [{ type: "text", text: "done" }],
+  },
+];
+
 describe("bus_wait tool", () => {
   const ORIGINAL_ENV = process.env["SPACE_BUS_CONFIG"];
   const ORIGINAL_FETCH = globalThis.fetch;
@@ -64,6 +79,8 @@ describe("bus_wait tool", () => {
             status: 200,
           }),
         "/question": () => new Response(JSON.stringify([]), { status: 200 }),
+        "/session/ses_a/message?limit=50": () =>
+          new Response(JSON.stringify(FINISHED_TURN), { status: 200 }),
       });
       const busWait = makeBusWait(dir);
       const out = (await busWait.execute(
@@ -156,6 +173,8 @@ describe("bus_wait tool", () => {
               status: 200,
             }),
           "/question": () => new Response(JSON.stringify([]), { status: 200 }),
+          "/session/ses_a/message?limit=50": () =>
+            new Response(JSON.stringify(FINISHED_TURN), { status: 200 }),
         });
         // Deliberately pass a directory that has no ambient spacebus.json —
         // the explicit roster param must still resolve.
@@ -194,6 +213,8 @@ describe("bus_wait tool", () => {
               status: 200,
             }),
           "/question": () => new Response(JSON.stringify([]), { status: 200 }),
+          "/session/ses_a/message?limit=50": () =>
+            new Response(JSON.stringify(FINISHED_TURN), { status: 200 }),
         });
         const busWait = makeBusWait(dir);
         const out = (await busWait.execute(
