@@ -1628,6 +1628,24 @@ export async function wait(
       .filter((s) => NEEDS_ATTENTION_STATES.includes(s.state))
       .map((s) => s.sessionId);
 
+  // A poll's observation of a session (blocked on a question, or busy) is
+  // newer than any evidence read that started before it, and outranks it.
+  // Each poll write bumps the session's counter; evidence captures the counter
+  // when it starts and commits nothing once it has moved. A poll that merely
+  // sees the session idle again writes nothing, so a slow read keeps its
+  // progress. A dropped read is not lost: the session is a candidate again on
+  // a later poll if it is still idle.
+  const observations = new Map<string, number>();
+  const observationsOf = (id: string): number => observations.get(id) ?? 0;
+  const observe = (
+    id: string,
+    state: SessionState,
+    extra?: Pick<SessionStateInfo, "pendingQuestion">,
+  ): void => {
+    observations.set(id, observationsOf(id) + 1);
+    setState(id, state, extra);
+  };
+
   /** Phase 1: status + questions for one directory. Returns the sessions the
    * status map reports idle: only *candidates* for completion. */
   async function pollGroup(group: WaitGroup): Promise<Candidate[]> {
@@ -1658,7 +1676,7 @@ export async function wait(
         candidates.push({ id, directory: group.directory });
         continue;
       }
-      setState(id, state, { pendingQuestion });
+      observe(id, state, { pendingQuestion });
     }
     return candidates;
   }
@@ -1719,6 +1737,7 @@ export async function wait(
   ): Promise<void> {
     const remaining = budgetEnd - Date.now();
     if (remaining <= 0 || stop.signal.aborted) return;
+    const observed = observationsOf(c.id);
     const verdict = await readTurnEvidence(
       baseUrl,
       credentials,
@@ -1727,10 +1746,13 @@ export async function wait(
       Math.min(API_REQUEST_TIMEOUT_MS, remaining),
       stop.signal,
     );
+    if (observationsOf(c.id) !== observed) return; // a poll saw it since
     if (verdict === "unfinished") setState(c.id, "running");
     if (verdict !== "finished") return; // unreadable: keep last-known
     const state = await recheckSession(c, budgetEnd, stop.signal);
-    if (state !== undefined) setState(c.id, state);
+    if (state !== undefined && observationsOf(c.id) === observed) {
+      setState(c.id, state);
+    }
   }
 
   /** Starts reads for pending candidates while a worker slot is free. Called

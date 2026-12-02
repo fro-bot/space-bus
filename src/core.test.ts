@@ -2357,6 +2357,165 @@ describe("wait()", () => {
         expect(hung.state.aborted).toBe(1);
       });
 
+      describe("a poll's observation of a session outranks that session's in-flight evidence", () => {
+        type Gate = { promise: Promise<void>; open: () => void };
+        const makeGate = (): Gate => {
+          let open: () => void = () => undefined;
+          const promise = new Promise<void>((resolve) => {
+            open = resolve;
+          });
+          return { promise, open };
+        };
+        const settle = async () => {
+          for (let i = 0; i < 8; i++) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+        };
+
+        /**
+         * Same-session race, scheduled by gates instead of timing: ses_a is
+         * idle, so its evidence read starts; the next poll then observes ses_a
+         * (a new question, or a new turn), while that cycle is still held open
+         * by ses_b's directory; only then does the evidence response land. The
+         * wait deadline passes while the held poll is open, so the result is
+         * whatever the evidence write left behind.
+         */
+        async function lateEvidence(opts: {
+          late: "history" | "recheck";
+          observed: "question" | "busy";
+        }) {
+          const statuses: Record<string, { type: string }> = {
+            ses_b: { type: "busy" },
+          };
+          const questions: Record<
+            string,
+            { id: string; sessionID: string; questions: unknown[] }
+          > = {};
+          const base = makeWaitFetch({
+            sessionDirs: { ses_a: dirA, ses_b: dirB },
+            statuses,
+            questions,
+            messages: {
+              ses_a: opts.late === "history" ? [] : finishedTurn("u1"),
+            },
+          });
+          const evidence = { reached: makeGate(), release: makeGate() };
+          const otherPoll = { reached: makeGate(), release: makeGate() };
+          // Requests are keyed by who asked, what, and how many times, so the
+          // scenario is a table: fixture edits made just before a request is
+          // sampled, and requests whose sampled response is delivered late.
+          // ses_a's status calls: 1 is cycle 1's poll; then the recheck (late
+          // recheck) and cycle 2's poll, in that order.
+          const counts = new Map<string, number>();
+          const keyOf = (dir: string | undefined, url: string): string => {
+            const path = url.replace("http://127.0.0.1:4096", "");
+            const who = path.includes("/message?")
+              ? "history"
+              : `${dir === dirA ? "A" : "B"} ${path}`;
+            counts.set(who, (counts.get(who) ?? 0) + 1);
+            return `${who}#${counts.get(who)}`;
+          };
+          const observation = {
+            question: [
+              "A /question#2",
+              () => {
+                questions["q1"] = {
+                  id: "q1",
+                  sessionID: "ses_a",
+                  questions: [{ question: "pick", options: [{ label: "a" }] }],
+                };
+              },
+            ],
+            busy: [
+              "A /session/status#3",
+              () => {
+                statuses["ses_a"] = { type: "busy" };
+              },
+            ],
+          } as const;
+          const lateRequest = {
+            history: "history#1",
+            recheck: "A /session/status#2",
+          } as const;
+          const [observedKey, observe] = observation[opts.observed];
+          const edits = new Map<string, () => void>([[observedKey, observe]]);
+          const holds = new Map([
+            [lateRequest[opts.late], evidence],
+            ["B /session/status#2", otherPoll],
+          ]);
+          globalThis.fetch = (async (
+            input: string | URL | Request,
+            init?: RequestInit,
+          ) => {
+            const url = typeof input === "string" ? input : input.toString();
+            const dir = (init?.headers as Record<string, string>)?.[
+              "x-opencode-directory"
+            ];
+            const key = keyOf(dir, url);
+            edits.get(key)?.();
+            const res = await base(input, init); // sampled now
+            const hold = holds.get(key);
+            if (hold) {
+              hold.reached.open();
+              await hold.release.promise; // ...delivered late
+            }
+            return res;
+          }) as unknown as typeof fetch;
+
+          const realNow = Date.now;
+          let skew = 0;
+          Date.now = () => realNow() + skew;
+          try {
+            const result = callWait(["ses_a", "ses_b"], {
+              timeoutMs: 60_000,
+              pollIntervalMs: 10,
+            });
+            await evidence.reached.promise;
+            await otherPoll.reached.promise;
+            await settle(); // cycle 2 has recorded its observation of ses_a
+            evidence.release.open();
+            await settle(); // the late evidence response has been processed
+            skew = 10 * 60_000; // deadline passes while the other poll is open
+            otherPoll.release.open();
+            return await result;
+          } finally {
+            Date.now = realNow;
+            evidence.release.open();
+            otherPoll.release.open();
+          }
+        }
+
+        test.each([
+          ["an unfinished history read", "history"],
+          ["a status recheck that finds the session idle", "recheck"],
+        ] as const)(
+          "%s that lands after a poll saw a question keeps blocked and the question",
+          async (_label, late) => {
+            const res = await lateEvidence({ late, observed: "question" });
+            expect(res.ok).toBe(true);
+            if (!res.ok) return;
+            expect(res.timedOut).toBe(false);
+            expect(res.waker).toEqual(["ses_a"]);
+            expect(stateOf(res, "ses_a")).toBe("blocked");
+            const a = res.sessions.find((s) => s.sessionId === "ses_a");
+            expect(a?.resultAvailable).toBe(false);
+            expect(a?.pendingQuestion?.preview).toContain("pick");
+          },
+        );
+
+        test("a status recheck that finds the session idle does not complete a session a poll saw start a new turn", async () => {
+          const res = await lateEvidence({ late: "recheck", observed: "busy" });
+          expect(res.ok).toBe(true);
+          if (!res.ok) return;
+          expect(res.timedOut).toBe(true);
+          expect(res.waker).toEqual([]);
+          expect(stateOf(res, "ses_a")).toBe("running");
+          expect(
+            res.sessions.find((s) => s.sessionId === "ses_a")?.resultAvailable,
+          ).toBe(false);
+        });
+      });
+
       test("a history slower than the poll interval keeps its progress and still completes", async () => {
         const base = makeWaitFetch({
           sessionDirs: { ses_slow: dirA },
