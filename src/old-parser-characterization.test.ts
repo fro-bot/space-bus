@@ -92,6 +92,31 @@ out.swapLoad = attempt(() => getRosterAtPath(swap));
 console.log(JSON.stringify(out));
 `;
 
+// Parity driver: runs the SAME valid v1 documents through whichever source
+// tree it is pointed at (argv[2] = tree root) and reports what each package's
+// read path produces — the parsed manifest (defaults/unknown-field handling),
+// the managed predicate, and `getProjects` (home expansion + `exists`). Run
+// once against the extracted v0.17.0 tree and once against this checkout.
+const PARITY_DRIVER = `
+const [root, ...files] = process.argv.slice(2);
+const { getRosterAtPath, getProjects, isManagedRosterAtPath } = await import(root + "/src/config.ts");
+const out = files.map((file) => {
+  const manifest = getRosterAtPath(file);
+  return {
+    manifest,
+    managed: isManagedRosterAtPath(file),
+    projects: getProjects(manifest),
+  };
+});
+console.log(JSON.stringify(out));
+`;
+
+interface ParityResult {
+  manifest: { server: Record<string, unknown>; projects: unknown[] };
+  managed: boolean;
+  projects: { expandedPath: string; exists: boolean }[];
+}
+
 type Attempt = { ok: boolean; value?: unknown; error?: string };
 
 interface OldResults {
@@ -111,11 +136,43 @@ interface OldResults {
 const SHARED = { registrationPath: "/var/run/opencode/reg.json" };
 const projects = [{ name: "svc", path: "~/svc", description: "svc" }];
 
+// Valid v1 documents carrying unknown fields at every object level (top,
+// server, managed, project): v0.17.0 strips them, and so must this package.
+const V1_PARITY_DOCS = {
+  external: {
+    futureTop: { keep: false },
+    server: { baseUrl: "http://127.0.0.1:4096", futureServer: 1 },
+    projects: [
+      { name: "home", path: "~/svc", description: "~ expands", owner: "x" },
+      { name: "abs", path: "/abs/missing", description: "absolute path" },
+    ],
+  },
+  managedDefaults: {
+    server: { managed: {} },
+    projects: [{ name: "home", path: "~/missing", description: "d" }],
+  },
+  managedFull: {
+    server: {
+      managed: {
+        command: ["opencode", "serve"],
+        cwd: "/srv",
+        port: 0,
+        futureManaged: true,
+      },
+      futureServer: [1],
+    },
+    projects: [],
+  },
+};
+
 describe.skipIf(!HAVE_TAG)(
   "released v0.17.0 roster parser, in isolation",
   () => {
     let scratch: string;
     let results: OldResults;
+    let parityFiles: string[];
+    let parityOld: ParityResult[];
+    let parityNew: ParityResult[];
     const docs = {
       mixedExternal: {
         server: { baseUrl: "http://127.0.0.1:4096", shared: SHARED },
@@ -172,6 +229,39 @@ describe.skipIf(!HAVE_TAG)(
       results = JSON.parse(
         stdout.trim().split("\n").pop() ?? "{}",
       ) as OldResults;
+
+      // Parity: identical documents and identical env through the extracted
+      // v0.17.0 tree and through this checkout. `~/svc` exists (HOME is the
+      // scratch dir), `~/missing` and `/abs/missing` do not.
+      mkdirSync(join(scratch, "svc"));
+      writeFileSync(join(scratch, "parity-driver.ts"), PARITY_DRIVER);
+      parityFiles = Object.entries(V1_PARITY_DOCS).map(([name, doc]) => {
+        const file = join(scratch, `parity-${name}.json`);
+        writeFileSync(file, JSON.stringify(doc, null, 2));
+        return file;
+      });
+      const runParity = (root: string): ParityResult[] =>
+        JSON.parse(
+          execFileSync(
+            process.execPath,
+            [join(scratch, "parity-driver.ts"), root, ...parityFiles],
+            {
+              cwd: root,
+              env: {
+                PATH: process.env["PATH"] ?? "",
+                HOME: scratch,
+                XDG_CONFIG_HOME: join(scratch, "config"),
+                XDG_STATE_HOME: join(scratch, "state"),
+              },
+              encoding: "utf8",
+            },
+          )
+            .trim()
+            .split("\n")
+            .pop() ?? "[]",
+        ) as ParityResult[];
+      parityOld = runParity(oldTree);
+      parityNew = runParity(REPO_ROOT);
     });
 
     afterAll(() => {
@@ -216,16 +306,76 @@ describe.skipIf(!HAVE_TAG)(
       expect(parseRosterManifest(docs.pure).ok).toBe(true);
     });
 
-    test("v1 manifests parse identically in the old and new packages", () => {
-      const v1 = {
-        server: { baseUrl: "http://127.0.0.1:4096" },
-        projects,
+    test("valid v1 external + managed manifests read identically in the old and new packages", () => {
+      // Anti-vacuity: both sides actually produced one result per document.
+      expect(parityOld).toHaveLength(Object.keys(V1_PARITY_DOCS).length);
+      expect(parityNew).toHaveLength(parityOld.length);
+
+      // The whole read path agrees: parsed manifest (defaults + unknown-field
+      // stripping), managed predicate, and `~` expansion / `exists`.
+      expect(parityNew).toEqual(parityOld);
+
+      // Pin what "identical" means so a vacuous match can't pass: unknown
+      // fields are stripped at every level, `managed: {}` stays empty (no
+      // injected defaults), and expansion/exists reflect the shared HOME.
+      const [external, managedDefaults, managedFull] = parityOld as [
+        ParityResult,
+        ParityResult,
+        ParityResult,
+      ];
+      expect(external.manifest.server).toEqual({
+        baseUrl: "http://127.0.0.1:4096",
+      });
+      expect(external.manifest).not.toHaveProperty("futureTop");
+      expect(external.manifest.projects[0]).toEqual({
+        name: "home",
+        path: "~/svc",
+        description: "~ expands",
+      });
+      expect(external.managed).toBe(false);
+      expect(external.projects.map((p) => [p.expandedPath, p.exists])).toEqual([
+        [join(scratch, "svc"), true],
+        ["/abs/missing", false],
+      ]);
+      expect(managedDefaults.manifest.server).toEqual({ managed: {} });
+      expect(managedDefaults.managed).toBe(true);
+      expect(managedDefaults.projects[0]).toMatchObject({
+        expandedPath: join(scratch, "missing"),
+        exists: false,
+      });
+      expect(managedFull.manifest.server).toEqual({
+        managed: { command: ["opencode", "serve"], cwd: "/srv", port: 0 },
+      });
+      expect(managedFull.managed).toBe(true);
+
+      // In-process: the new pure parser agrees with the old package's read of
+      // the same documents, document by document.
+      for (const [i, doc] of Object.values(V1_PARITY_DOCS).entries()) {
+        const parsed = parseRosterManifest(doc);
+        expect(parsed.ok).toBe(true);
+        expect<unknown>(parsed.ok ? parsed.manifest : undefined).toEqual(
+          parityOld[i]?.manifest,
+        );
+      }
+    });
+
+    test("negative control: the parity comparison fails when the new side diverges", () => {
+      const [external] = parityNew as [ParityResult];
+      // A new package that stopped stripping unknown fields would differ...
+      const unstripped = {
+        ...external,
+        manifest: {
+          ...external.manifest,
+          server: { ...external.manifest.server, futureServer: 1 },
+        },
       };
-      const parsed = parseRosterManifest(v1);
-      expect(parsed.ok && parsed.manifest).toEqual(v1);
-      // The old side of this equivalence is exercised by every pre-existing
-      // v1 test in config.test.ts/roster-edit.test.ts/registry.test.ts, which
-      // are unchanged and still pass against the new parser.
+      expect([unstripped]).not.toEqual([parityOld[0]]);
+      // ...as would a changed `~` expansion.
+      const reexpanded = {
+        ...external,
+        projects: external.projects.map((p) => ({ ...p, expandedPath: "/" })),
+      };
+      expect([reexpanded]).not.toEqual([parityOld[0]]);
     });
   },
 );

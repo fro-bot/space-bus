@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -704,5 +705,168 @@ describe("roster-edit: v2 shared designation", () => {
     }
     const registry = readRegistry();
     expect(registry.ok && registry.registry.rosters.length).toBe(0);
+  });
+});
+
+// --- editServer requires a readable, valid roster BEFORE any discovery access --
+//
+// inspectLive reaps a dead owner's discovery record, so editServer must prove
+// the roster is a readable, valid v1 document first. A roster it cannot read
+// or validate is refused with discovery state byte-identical.
+
+describe("roster-edit: editServer preflight precedes discovery access", () => {
+  const SECRET = "SECRET-TOKEN-do-not-echo";
+
+  function seedStale(path: string): string {
+    writeDiscovery(path, {
+      port: 4096,
+      pid: process.pid,
+      identity: "not-this-process",
+      password: "stale-password",
+      spawnConfig: {},
+      baseUrl: "http://127.0.0.1:4096",
+      rosterPath: path,
+    });
+    return readFileSync(discoveryFilePath(path), "utf8");
+  }
+
+  function expectRefusedUntouched(
+    path: string,
+    record: string,
+    fileBefore: string | undefined,
+  ): void {
+    const result = editServer(path, { baseUrl: "http://127.0.0.1:5000" });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error).not.toContain(SECRET);
+      expect(result.error).not.toContain("stale-password");
+    }
+    // inspectLive would have reaped this stale record had it run.
+    expect(existsSync(discoveryFilePath(path))).toBe(true);
+    expect(readFileSync(discoveryFilePath(path), "utf8")).toBe(record);
+    if (fileBefore !== undefined) {
+      expect(readFileSync(path, "utf8")).toBe(fileBefore);
+    }
+  }
+
+  test("malformed JSON: refused, roster and discovery byte-identical, no content echoed", () => {
+    const path = rosterPathFor();
+    const body = `{ "server": { "baseUrl": "${SECRET}" `;
+    writeFileSync(path, body);
+    const record = seedStale(path);
+    try {
+      expectRefusedUntouched(path, record, body);
+    } finally {
+      removeDiscovery(path);
+    }
+  });
+
+  test("schema-invalid roster: refused, roster and discovery byte-identical", () => {
+    for (const doc of [
+      { server: {}, projects: [] },
+      { server: { baseUrl: "http://127.0.0.1:4096" }, projects: "nope" },
+      { server: { baseUrl: `http://${SECRET}.example.com` }, projects: [] },
+      [],
+    ]) {
+      const path = join(scratchDir, `invalid-${Math.random()}.json`);
+      const body = JSON.stringify(doc);
+      writeFileSync(path, body);
+      const record = seedStale(path);
+      try {
+        expectRefusedUntouched(path, record, body);
+      } finally {
+        removeDiscovery(path);
+      }
+    }
+  });
+
+  test("unreadable roster (permission denied): refused, discovery byte-identical", () => {
+    if (process.getuid?.() === 0) return; // root ignores mode bits
+    const path = rosterPathFor();
+    const body = JSON.stringify({
+      server: { managed: {} },
+      projects: [],
+    });
+    writeFileSync(path, body);
+    const record = seedStale(path);
+    chmodSync(path, 0o000);
+    try {
+      expectRefusedUntouched(path, record, undefined);
+    } finally {
+      chmodSync(path, 0o644);
+      removeDiscovery(path);
+    }
+    expect(readFileSync(path, "utf8")).toBe(body);
+  });
+
+  test("missing roster and directory-as-roster: refused, discovery byte-identical", () => {
+    const missing = join(scratchDir, "missing.json");
+    const missingRecord = seedStale(missing);
+    const asDir = join(scratchDir, "dir.json");
+    mkdirSync(asDir);
+    const dirRecord = seedStale(asDir);
+    try {
+      expectRefusedUntouched(missing, missingRecord, undefined);
+      expectRefusedUntouched(asDir, dirRecord, undefined);
+    } finally {
+      removeDiscovery(missing);
+      removeDiscovery(asDir);
+    }
+  });
+
+  test("symlinked roster: refused before discovery, link and target untouched", () => {
+    const target = join(scratchDir, "target.json");
+    const body = JSON.stringify({ server: { managed: {} }, projects: [] });
+    writeFileSync(target, body);
+    const link = join(scratchDir, "link.json");
+    symlinkSync(target, link);
+    const record = seedStale(link);
+    try {
+      expectRefusedUntouched(link, record, body);
+    } finally {
+      removeDiscovery(link);
+    }
+  });
+
+  test("positive control: a readable, valid v1 roster proceeds; the stale record is reaped and the edit lands", () => {
+    const path = rosterPathFor();
+    expect(createRoster({ name: "v1-ctl", rosterPath: path })).toEqual({
+      ok: true,
+    });
+    seedStale(path);
+    try {
+      expect(editServer(path, { baseUrl: "http://127.0.0.1:5000" })).toEqual({
+        ok: true,
+      });
+      expect(existsSync(discoveryFilePath(path))).toBe(false);
+      expect(JSON.parse(readFileSync(path, "utf8")).server).toEqual({
+        baseUrl: "http://127.0.0.1:5000",
+      });
+    } finally {
+      removeDiscovery(path);
+    }
+  });
+
+  test("positive control: a live record on a valid v1 roster still blocks the edit", () => {
+    const path = rosterPathFor();
+    expect(createRoster({ name: "v1-live", rosterPath: path })).toEqual({
+      ok: true,
+    });
+    writeDiscovery(path, {
+      port: 4096,
+      pid: process.pid,
+      identity: captureIdentity(process.pid) ?? "",
+      password: "live-password",
+      spawnConfig: {},
+      baseUrl: "http://127.0.0.1:4096",
+      rosterPath: path,
+    });
+    try {
+      const result = editServer(path, { baseUrl: "http://127.0.0.1:5000" });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toContain("stop");
+    } finally {
+      removeDiscovery(path);
+    }
   });
 });

@@ -930,3 +930,128 @@ describe("U3 lifecycle gate: supervision after a roster is repointed to v2", () 
     expect(isAlive(sleeper.pid as number)).toBe(true);
   });
 });
+
+// --- Supervisor died-path reap -----------------------------------------------
+//
+// `serverStatus` is read-only, so it still answers `running:false` for a roster
+// whose generation cannot be verified. The supervisor's died-path then reaps a
+// surviving process group. That is a signal, i.e. a mutation: eligibility must
+// be re-checked immediately before it, not inferred from the earlier read.
+//
+// Fixture: `sh -c "sleep 120 & exit 0"` detached. The sh leader exits, the
+// `sleep` member survives in the leader's process group — exactly the "wrapper
+// died, child orphaned" shape `reapSurvivingGroup` targets. The group belongs to
+// this test; nothing else is ever signalled.
+
+describe("U3 lifecycle gate: supervisor died-path reap re-checks mutation eligibility", () => {
+  let leaderPid: number;
+
+  const groupAlive = (): boolean => {
+    try {
+      process.kill(-leaderPid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  beforeEach(async () => {
+    const leader = spawn("sh", ["-c", "sleep 120 & exit 0"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    leader.unref();
+    leaderPid = leader.pid as number;
+    await new Promise<void>((resolve) => leader.once("exit", () => resolve()));
+    // Precondition the reap path needs: leader gone, its group still populated.
+    expect(isAlive(leaderPid)).toBe(false);
+    expect(groupAlive()).toBe(true);
+  });
+
+  afterEach(() => {
+    try {
+      process.kill(-leaderPid, "SIGKILL"); // fixture-owned group only
+    } catch {
+      // already gone
+    }
+  });
+
+  /** Supervises with a status that is running on tick 1 and `running:false`
+   * afterwards (what the read-only serverStatus reports for an unverifiable
+   * roster); `breakRoster` runs during the first inter-tick sleep. */
+  async function superviseDying(breakRoster: () => void) {
+    writeJson({ server: { managed: {} }, projects: [] });
+    let statusCalls = 0;
+    const outcome = await superviseServer(
+      rosterPath,
+      {
+        baseUrl: "http://127.0.0.1:4999",
+        credentials: { username: "opencode", password: "seeded-password" },
+        pid: leaderPid,
+        port: 4999,
+      },
+      {
+        sleep: async () => breakRoster(),
+        status: () => {
+          statusCalls += 1;
+          return statusCalls === 1
+            ? { running: true, pid: leaderPid }
+            : { running: false };
+        },
+        probe: async () => "ready",
+      },
+    );
+    return { outcome, statusCalls };
+  }
+
+  test("control: a legitimate v1 roster still reaps the orphaned group", async () => {
+    const { outcome, statusCalls } = await superviseDying(() => {});
+    expect(outcome).toEqual({ reason: "died" });
+    expect(statusCalls).toBe(2);
+    expect(groupAlive()).toBe(false);
+  });
+
+  test.each([
+    ["roster becomes invalid JSON", () => writeFileSync(rosterPath, "{ nope")],
+    [
+      "roster becomes unreadable (directory in its place)",
+      () => {
+        rmSync(rosterPath);
+        mkdirSync(rosterPath);
+      },
+    ],
+    [
+      "roster becomes a symlink loop",
+      () => {
+        rmSync(rosterPath);
+        symlinkSync(join(dir, "loop-b"), rosterPath);
+        symlinkSync(rosterPath, join(dir, "loop-b"));
+      },
+    ],
+    [
+      "roster is repointed to v2 shared",
+      () =>
+        writeJson({
+          server: { shared: { registrationPath: REGISTRATION } },
+          projects: [],
+        }),
+    ],
+    [
+      "roster gains an ambiguous designation",
+      () => writeJson({ server: { managed: {}, shared: null }, projects: [] }),
+    ],
+  ])(
+    "%s after supervision starts: died is reported but the group is NOT signalled",
+    async (_name, breakRoster) => {
+      const { outcome } = await superviseDying(breakRoster);
+      expect(outcome).toEqual({ reason: "died" });
+      expect(groupAlive()).toBe(true);
+    },
+  );
+
+  test("a roster that disappears (ENOENT, deleted v1) still allows the reap", async () => {
+    const { outcome } = await superviseDying(() => rmSync(rosterPath));
+    expect(outcome).toEqual({ reason: "died" });
+    expect(groupAlive()).toBe(false);
+  });
+});

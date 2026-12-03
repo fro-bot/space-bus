@@ -77,8 +77,8 @@ const SHARED_OPERATOR_ONLY_ERROR =
   "space-bus: the v2 `shared` designation is operator-only — write it into the roster file by hand; it cannot be created, changed or converted through roster edits";
 
 /** Whether the raw file at `rosterPath` mentions `server.shared` (valid or
- * not). Read-only and tolerant: any read/parse failure is "no" so the normal
- * path reports it. Lets editServer refuse before probing v1 discovery. */
+ * not). Read-only and tolerant: any read/parse failure is "no". Only used to
+ * pick the refusal message for a roster that already failed validation. */
 function fileMentionsSharedDesignation(rosterPath: string): boolean {
   try {
     const json: unknown = JSON.parse(readFileSync(rosterPath, "utf8"));
@@ -153,16 +153,23 @@ function validateManifest(
   return { ok: true, manifest: parsed.manifest };
 }
 
-/** Reads and validates the roster file at `rosterPath`. Never throws. */
+type ReadFailure = "read" | "json" | "schema";
+
+/** Reads and validates the roster file at `rosterPath`. Never throws.
+ * `reason` classifies a failure without parsing the (content-bearing)
+ * message, for callers that must not echo it. */
 function readManifest(
   rosterPath: string,
-): { ok: true; manifest: RosterManifest } | { ok: false; error: string } {
+):
+  | { ok: true; manifest: RosterManifest }
+  | { ok: false; error: string; reason: ReadFailure } {
   let raw: string;
   try {
     raw = readFileSync(rosterPath, "utf8");
   } catch (err) {
     return {
       ok: false,
+      reason: "read",
       error: `space-bus: cannot read roster at ${rosterPath}: ${String(err)}`,
     };
   }
@@ -172,10 +179,12 @@ function readManifest(
   } catch (err) {
     return {
       ok: false,
+      reason: "json",
       error: `space-bus: roster at ${rosterPath} is not valid JSON: ${String(err)}`,
     };
   }
-  return validateManifest(json);
+  const validated = validateManifest(json);
+  return validated.ok ? validated : { ...validated, reason: "schema" };
 }
 
 /**
@@ -299,6 +308,57 @@ function writeRosterExclusive(
   return { ok: true };
 }
 
+/** Refusal for a symlinked roster file, or null. lstat failure (e.g. ENOENT)
+ * is left to the reader, which reports it uniformly. */
+function symlinkRefusal(rosterPath: string): Result | null {
+  try {
+    if (lstatSync(rosterPath).isSymbolicLink()) {
+      return {
+        ok: false,
+        error: `space-bus: refusing to edit a symlinked roster file at ${rosterPath}`,
+      };
+    }
+  } catch {
+    // handled by the reader
+  }
+  return null;
+}
+
+/**
+ * Gate for operations that probe v1 discovery (which can reap a dead owner's
+ * record): the roster must be a readable, valid, non-symlinked v1 document
+ * BEFORE any discovery access. Returns a refusal or `{ ok: true }`.
+ *
+ * The refusal text is fixed (path and failure class only): parse and fs error
+ * strings can quote file content, so they are deliberately not echoed here.
+ * A v2 designation (valid, mixed or malformed) is refused as operator-only.
+ */
+function preflightV1Roster(rosterPath: string): Result {
+  const symlinked = symlinkRefusal(rosterPath);
+  if (symlinked) return symlinked;
+  const current = readManifest(rosterPath);
+  if (current.ok) {
+    return isSharedManifest(current.manifest)
+      ? { ok: false, error: SHARED_OPERATOR_ONLY_ERROR }
+      : { ok: true };
+  }
+  if (
+    current.reason === "schema" &&
+    fileMentionsSharedDesignation(rosterPath)
+  ) {
+    return { ok: false, error: SHARED_OPERATOR_ONLY_ERROR };
+  }
+  const what = {
+    read: "could not be read",
+    json: "is not valid JSON",
+    schema: "is not a valid roster",
+  }[current.reason];
+  return {
+    ok: false,
+    error: `space-bus: refusing to edit the server block of ${rosterPath} (it ${what}) — no daemon state was inspected`,
+  };
+}
+
 /** Read-validate-mutate-validate-write: shared by every project/server
  * edit below. `mutate` receives the currently-valid manifest and returns
  * the candidate next document; if the candidate fails re-validation, the
@@ -309,19 +369,11 @@ function editManifest(
   rosterPath: string,
   mutate: (current: RosterManifest) => RosterManifest | Result,
 ): Result {
-  try {
-    if (lstatSync(rosterPath).isSymbolicLink()) {
-      return {
-        ok: false,
-        error: `space-bus: refusing to edit a symlinked roster file at ${rosterPath}`,
-      };
-    }
-  } catch {
-    // lstat failure (e.g. ENOENT) is handled uniformly by readManifest below.
-  }
+  const symlinked = symlinkRefusal(rosterPath);
+  if (symlinked) return symlinked;
 
   const current = readManifest(rosterPath);
-  if (!current.ok) return current;
+  if (!current.ok) return { ok: false, error: current.error };
 
   const mutated = mutate(current.manifest);
   if ("ok" in mutated) return mutated; // mutate short-circuited with an error
@@ -493,14 +545,14 @@ export function updateProject(
  * `editServer` carries this guard.
  */
 export function editServer(rosterPath: string, server: ServerConfig): Result {
-  // v2 refusals come first, before ANY v1 discovery probe (which can reap
-  // records): never write a designation, never edit a roster that has one.
-  if (
-    hasSharedDesignation(server) ||
-    fileMentionsSharedDesignation(rosterPath)
-  ) {
+  // Refusals come first, before ANY v1 discovery probe (which can reap
+  // records): never write a designation; and only a readable, valid v1
+  // roster may proceed to the daemon check.
+  if (hasSharedDesignation(server)) {
     return { ok: false, error: SHARED_OPERATOR_ONLY_ERROR };
   }
+  const preflight = preflightV1Roster(rosterPath);
+  if (!preflight.ok) return preflight;
   // Any live daemon blocks the edit, including one whose recorded endpoint is
   // refused for attaching (it still exists; editing under it is split-brain).
   if (inspectLive(rosterPath).state !== "none") {

@@ -6,19 +6,11 @@ category: integration-issues
 module: space-bus
 problem_type: integration_issue
 component: roster-manifest
-symptoms:
-
-- "an older @fro.bot/space-bus refuses a roster whose server block is `{ shared: { registrationPath } }` with 'neither was present'"
-- "an older package silently accepts a hand-written `{ baseUrl, shared }` or `{ managed, shared }` block as plain v1"
-  root_cause: wrong_api
-  resolution_type: code_fix
-  severity: medium
-  tags:
-- roster
-- spacebus-json
-- v2
-- rollback
-- unknown-key-stripping
+symptoms: ["an older @fro.bot/space-bus refuses a roster whose server block is `{ shared: { registrationPath } }` with 'neither was present'", "an older package silently accepts a hand-written `{ baseUrl, shared }` or `{ managed, shared }` block as plain v1"]
+root_cause: wrong_api
+resolution_type: code_fix
+severity: medium
+tags: [roster, spacebus-json, v2, rollback, unknown-key-stripping]
 
 ---
 

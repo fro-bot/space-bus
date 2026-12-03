@@ -115,6 +115,10 @@ Security posture: each spawn gets a freshly generated password (never reused, ne
 
 Programmatic consumers (e.g. Mothership) that want to drive the lifecycle directly without the CLI can import `@fro.bot/space-bus/managed-server` (Node-only; `ensureServer`/`serverStatus`/`stopServer`).
 
+If `stopServer` detects a startup in progress before discovery is published, it rejects rather than returning `{ stopped: false }`. The CLI reports the error on stderr and exits with status 1. Retry `stop` after startup finishes; do not treat this error as confirmation that the daemon is stopped.
+
+If `ensureServer` finds a provisional startup record but cannot establish ownership or confirm termination, it can refuse to start a replacement and leave the record in place. A wrapper can exit while another process in its group still holds the port. Do not signal a process based on its recorded PID alone. If you cannot independently identify the daemon, leave the process and record untouched and investigate. Retry after resolving the recovery condition described in the error.
+
 ## `space-bus service` (macOS, launchd v1)
 
 Reboot-persistent daemon on top of the managed server: registers a per-user launchd agent that wraps `serve --foreground`, so the roster's server survives host reboots and crashes without a live operator noticing it died.
