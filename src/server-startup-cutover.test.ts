@@ -1035,3 +1035,123 @@ describe("U3 startup cutover: a failed provisional write is inside the abort sco
     expect(out.error?.message).not.toMatch(/no recovery record exists/);
   });
 });
+
+// --- PR 323 round 2: a `stopped:false` stop only answers for a clear observation --
+
+describe("U3 startup cutover: stale stop vs a concurrent startup", () => {
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  function writeStale(): void {
+    writeDiscovery(rosterPath, {
+      port: 4998,
+      pid: 2_147_483_000,
+      identity: "bogus-dead-identity",
+      password: "stale-secret",
+      spawnConfig: {},
+      baseUrl: "http://127.0.0.1:4998",
+    });
+  }
+
+  test("control: an ordinary stale cleanup with no successor still returns stopped:false", async () => {
+    writeStale();
+    const phases: string[] = [];
+    setStopHook(rosterPath, (phase) => {
+      phases.push(phase);
+    });
+    expect(await stopServer(rosterPath)).toEqual({ stopped: false });
+    expect(phases).toEqual([
+      "before-record-cleanup",
+      "after-final-marker-check",
+    ]);
+    expect(readDiscovery(rosterPath)).toBeNull();
+  });
+
+  test("a stale stop finishing while a real ensure holds the lock (paused after lock acquisition) is a retry, not an all-clear", async () => {
+    writeStale();
+    const stopAtCleanup = deferred();
+    const releaseStop = deferred();
+    const ensureAtLock = deferred();
+    const releaseEnsure = deferred();
+    const spy = spyOnSignals();
+    try {
+      setStopHook(rosterPath, async (phase) => {
+        if (phase !== "before-record-cleanup") return;
+        stopAtCleanup.resolve();
+        await releaseStop.promise;
+      });
+      // Stop has read the stale record and is paused just before its cleanup.
+      const stopP = stopServer(rosterPath).then(
+        (value) => ({ value }),
+        (error: Error) => ({ error }),
+      );
+      await stopAtCleanup.promise;
+
+      // A real ensure now reaps the stale record, takes the lock, and pauses.
+      setStartupHook(rosterPath, async (phase) => {
+        if (phase !== "lock-held") return;
+        ensureAtLock.resolve();
+        await releaseEnsure.promise;
+      });
+      const ensureP = ensureServer(rosterPath, { readinessBudgetMs: 10_000 });
+      await ensureAtLock.promise;
+      expect(existsSync(lockFilePath(rosterPath))).toBe(true);
+      expect(readDiscovery(rosterPath)).toBeNull(); // ensure already reaped it
+
+      // Stop finishes its stale cleanup (record: absent) while startup is in flight.
+      releaseStop.resolve();
+      const outcome = await stopP;
+      expect("error" in outcome).toBe(true);
+      if ("error" in outcome) {
+        expect(outcome.error.message).toMatch(/starting/);
+        expect(outcome.error.message).toContain(rosterPath);
+        expect(outcome.error.message).toContain("retry");
+      }
+
+      // Startup is undisturbed: it resumes, spawns and publishes.
+      releaseEnsure.resolve();
+      const handle = await ensureP;
+      killList.push(handle.pid);
+      expect(readDiscovery(rosterPath)?.pid).toBe(handle.pid);
+      expect(isAlive(handle.pid)).toBe(true);
+      expect(spy.signals).toEqual([]); // nothing signalled by stop or the dead-record reap
+    } finally {
+      spy.restore();
+      releaseStop.resolve();
+      releaseEnsure.resolve();
+    }
+  });
+
+  test("a startup that publishes between the final marker check and the final discovery read is reported, not lost", async () => {
+    writeStale();
+    let publishedPid = 0;
+    const spy = spyOnSignals();
+    try {
+      setStopHook(rosterPath, async (phase) => {
+        if (phase !== "after-final-marker-check") return;
+        const handle = await ensureServer(rosterPath, {
+          readinessBudgetMs: 10_000,
+        });
+        publishedPid = handle.pid;
+        killList.push(handle.pid);
+      });
+      const err = await stopServer(rosterPath).then(
+        () => undefined,
+        (e: Error) => e,
+      );
+      expect(publishedPid).toBeGreaterThan(1);
+      expect(err?.message).toMatch(/different server/);
+      expect(err?.message).toContain(rosterPath);
+      expect(readDiscovery(rosterPath)?.pid).toBe(publishedPid);
+      expect(isAlive(publishedPid)).toBe(true);
+      expect(spy.signals).toEqual([]);
+    } finally {
+      spy.restore();
+    }
+  });
+});

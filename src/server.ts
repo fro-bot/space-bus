@@ -25,6 +25,7 @@ import {
   captureIdentity,
   closeQuietly,
   type DiscoveryFile,
+  discoveryFilePath,
   inspectLive,
   isAlive,
   type LockHandle,
@@ -945,7 +946,30 @@ async function finishStop(
       `space-bus: stop for roster ${rosterPath} finished with the server it targeted (${stopped ? "stopped" : "found stale"}), but a different server's discovery record has since appeared; that record was not touched and that server was not stopped — run stop again to act on it`,
     );
   }
+  // A `stopped:false` answer ("nothing running") must rest on a clear
+  // observation, not just on the stale record having gone away. See
+  // `confirmNothingStarting` for the ordering argument.
+  if (!stopped) await confirmNothingStarting(rosterPath);
   return { stopped };
+}
+
+/**
+ * After stale cleanup, check startup markers before checking discovery. The
+ * starter publishes before releasing its lock, so a successor can surface as
+ * either an in-progress startup or a published record. This observation does
+ * not prevent a future start; it does not hold the spawn lock.
+ */
+async function confirmNothingStarting(rosterPath: string): Promise<void> {
+  refuseWhileStarting(rosterPath);
+  await runStopHook(rosterPath, "after-final-marker-check");
+  if (
+    readDiscovery(rosterPath) !== null ||
+    existsSync(discoveryFilePath(rosterPath))
+  ) {
+    throw new Error(
+      `space-bus: stop for roster ${rosterPath} found nothing to stop, but a different server's discovery record appeared while it was checking; that record was not touched and that server was not stopped — run stop again to act on it`,
+    );
+  }
 }
 
 async function discoveryForStop(rosterPath: string) {

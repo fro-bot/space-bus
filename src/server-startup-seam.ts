@@ -38,7 +38,10 @@ export type StopPhase =
   | "after-marker-check"
   /** The server `stopServer` targeted is stopped (or was stale); its discovery
    * record has not yet been cleaned up. */
-  | "before-record-cleanup";
+  | "before-record-cleanup"
+  /** A `stopped:false` result's final startup-marker check came back clear;
+   * discovery has not yet been re-read. */
+  | "after-final-marker-check";
 
 export type StopHook = (phase: StopPhase) => void | Promise<void>;
 
