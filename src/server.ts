@@ -24,6 +24,7 @@ import {
   attachLive,
   captureIdentity,
   closeQuietly,
+  type DiscoveryFile,
   inspectLive,
   isAlive,
   type LockHandle,
@@ -34,7 +35,7 @@ import {
   readLockFile,
   readProvisional,
   releaseLock,
-  removeDiscovery,
+  removeDiscoveryIfExact,
   removeDiscoveryIfMatches,
   removeProvisional,
   verifyIdentity,
@@ -542,16 +543,18 @@ function checkStartable(rosterPath: string): Startable {
 /** Removes the provisional record only if it is still the one this startup
  * wrote (same pid, identity and password). A successor's or foreign record
  * — or an unreadable one — is left alone. Read-then-unlink, not atomic. */
-function removeOwnProvisional(rosterPath: string, own: StartupOwn): void {
+function isOwnProvisional(rosterPath: string, own: StartupOwn): boolean {
   const current = readProvisional(rosterPath);
-  if (
-    current &&
+  return (
+    current !== null &&
     current.pid === own.pid &&
     current.identity === (own.identity ?? "") &&
     current.password === own.password
-  ) {
-    removeProvisional(rosterPath);
-  }
+  );
+}
+
+function removeOwnProvisional(rosterPath: string, own: StartupOwn): void {
+  if (isOwnProvisional(rosterPath, own)) removeProvisional(rosterPath);
 }
 
 /**
@@ -571,8 +574,13 @@ async function abortStartup(
     removeOwnProvisional(rosterPath, own);
     throw error;
   }
+  // Only claim a retained record if matching durable evidence really exists
+  // (the provisional write may be what failed).
+  const guidance = isOwnProvisional(rosterPath, own)
+    ? "its recovery record was kept so the next serve/ensure can re-verify and reap it"
+    : `no recovery record exists for it, so nothing will reap it automatically: check pid ${own.pid} and stop it yourself only if you can independently identify it as this roster's managed daemon`;
   throw new Error(
-    `${error.message} — in addition, the started child (pid ${own.pid}) could not be confirmed terminated; its recovery record was kept so the next serve/ensure can re-verify and reap it`,
+    `${error.message} — in addition, the started child (pid ${own.pid}) could not be confirmed terminated; ${guidance}`,
   );
 }
 
@@ -736,19 +744,20 @@ async function spawnAndWaitReady(
   }
 
   const identity = captureIdentity(pid);
-  // Write a provisional record before the readiness wait — narrows the
-  // orphan window described in finding 7 (parent dies before full
-  // discovery is written).
-  writeProvisional(rosterPath, {
-    pid,
-    identity: identity ?? "",
-    password,
-    since: Date.now(),
-  });
   const own: StartupOwn = { pid, identity, password };
 
   let ready: { port: number; baseUrl: string };
   try {
+    // Write a provisional record before the readiness wait — narrows the
+    // orphan window described in finding 7 (parent dies before full
+    // discovery is written). INSIDE the abort scope: the child exists already,
+    // so a failed write must terminate it rather than leak it.
+    writeProvisional(rosterPath, {
+      pid,
+      identity: identity ?? "",
+      password,
+      since: Date.now(),
+    });
     await runStartupHook(rosterPath, "provisional-written");
     // Race the spawn 'error' event against the readiness wait: a bad
     // command surfaces here promptly instead of only via readiness
@@ -921,14 +930,24 @@ function refuseWhileStarting(rosterPath: string): void {
 }
 
 /**
- * The discovery record `stopServer` should act on, or null if there is none and
- * no startup is in flight. Publication writes discovery BEFORE it drops its
- * provisional record and releases its lock, so after a negative marker check
- * discovery is re-read: a startup that published between the first read and
- * the marker check is picked up here rather than reported as "nothing to stop".
- * Limit: a startup that begins only after the marker check is not seen; stop
- * answers for the moment it checked, not for the future.
+ * Recheck the generation after the stop wait. If it has changed, report the
+ * conflict rather than unlinking the replacement observed at cleanup.
+ * The final compare and unlink are not atomic (see removeDiscoveryIfExact).
  */
+async function finishStop(
+  rosterPath: string,
+  discovery: DiscoveryFile,
+  stopped: boolean,
+): Promise<{ stopped: boolean }> {
+  await runStopHook(rosterPath, "before-record-cleanup");
+  if (removeDiscoveryIfExact(rosterPath, discovery) === "replaced") {
+    throw new Error(
+      `space-bus: stop for roster ${rosterPath} finished with the server it targeted (${stopped ? "stopped" : "found stale"}), but a different server's discovery record has since appeared; that record was not touched and that server was not stopped — run stop again to act on it`,
+    );
+  }
+  return { stopped };
+}
+
 async function discoveryForStop(rosterPath: string) {
   const first = readDiscovery(rosterPath);
   if (first) return first;
@@ -951,8 +970,7 @@ export async function stopServer(
     // the child would otherwise leak, orphaned and still holding the
     // port — dead-wrapper parity with the supervision died-path reap.
     await reapSurvivingGroup(discovery.pid);
-    removeDiscovery(rosterPath);
-    return { stopped: false };
+    return finishStop(rosterPath, discovery, false);
   }
 
   const { pid } = discovery;
@@ -990,13 +1008,11 @@ export async function stopServer(
     // treat as already-gone (safe fallback). The genuine "already gone
     // between verify and signal" case is absorbed inside signalGroup and
     // surfaces as a dead read from waitForCompletion below, not here.
-    removeDiscovery(rosterPath);
-    return { stopped: true };
+    return finishStop(rosterPath, discovery, true);
   }
 
   if (await waitForCompletion(STOP_GRACE_MS)) {
-    removeDiscovery(rosterPath);
-    return { stopped: true };
+    return finishStop(rosterPath, discovery, true);
   }
 
   try {
@@ -1006,13 +1022,11 @@ export async function stopServer(
       return { stopped: false };
     }
     // Unexpected non-EPERM throw (see the SIGTERM branch above).
-    removeDiscovery(rosterPath);
-    return { stopped: true };
+    return finishStop(rosterPath, discovery, true);
   }
 
   if (await waitForCompletion(STOP_GRACE_MS)) {
-    removeDiscovery(rosterPath);
-    return { stopped: true };
+    return finishStop(rosterPath, discovery, true);
   }
 
   // Survived SIGKILL too (shouldn't happen) — leave the discovery file so

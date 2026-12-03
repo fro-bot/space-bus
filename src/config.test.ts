@@ -178,6 +178,59 @@ describe("config", () => {
     ).toThrow(/--config must be an absolute path or start with ~/);
   });
 
+  test("invalid override values are categorized, never echoed (URL userinfo, relative)", () => {
+    const urlMessage = (() => {
+      try {
+        resolveRosterPath(
+          undefined,
+          "https://SENTINEL_USER:SENTINEL_PW@host.example/spacebus.json",
+        );
+      } catch (e) {
+        return (e as Error).message;
+      }
+      return "";
+    })();
+    expect(urlMessage).toMatch(
+      /--config must be an absolute path or start with ~/,
+    );
+    expect(urlMessage).toContain("URL");
+    expect(urlMessage).not.toContain("SENTINEL");
+    expect(urlMessage).not.toContain("host.example");
+
+    const saved = process.env["SPACE_BUS_CONFIG"];
+    process.env["SPACE_BUS_CONFIG"] = "SENTINEL_REL/spacebus.json";
+    try {
+      let relMessage = "";
+      try {
+        resolveRosterPath();
+      } catch (e) {
+        relMessage = (e as Error).message;
+      }
+      expect(relMessage).toMatch(
+        /SPACE_BUS_CONFIG must be an absolute path or start with ~/,
+      );
+      expect(relMessage).toContain("relative");
+      expect(relMessage).not.toContain("SENTINEL");
+    } finally {
+      if (saved === undefined) delete process.env["SPACE_BUS_CONFIG"];
+      else process.env["SPACE_BUS_CONFIG"] = saved;
+    }
+  });
+
+  test("malformed roster JSON reports a category and path, not the raw contents", () => {
+    const file = join(dir, "spacebus.json");
+    writeFileSync(file, "SENTINEL_RAW_CONTENT {not json");
+    let message = "";
+    try {
+      readRosterAtPath(file);
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).toContain("not valid JSON");
+    expect(message).toContain(file);
+    expect(message).not.toContain("SENTINEL_RAW_CONTENT");
+  });
+
   test("non-localhost baseUrl is refused", () => {
     writeRoster(dir, { server: { baseUrl: "http://example.com:4096" } });
     expect(() => getRoster(dir)).toThrow(/localhost/);

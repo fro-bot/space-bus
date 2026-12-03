@@ -176,11 +176,11 @@ function readManifest(
   let json: unknown;
   try {
     json = JSON.parse(raw);
-  } catch (err) {
+  } catch {
     return {
       ok: false,
       reason: "json",
-      error: `space-bus: roster at ${rosterPath} is not valid JSON: ${String(err)}`,
+      error: `space-bus: roster at ${rosterPath} is not valid JSON (parse detail withheld: it can echo file contents) — fix the file's syntax`,
     };
   }
   const validated = validateManifest(json);

@@ -9,10 +9,13 @@ import {
 import { type ChildProcess, spawn } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   existsSync,
-  lstatSync,
+  constants as fsConstants,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -150,17 +153,35 @@ type Tree = Record<string, string>;
 function snapshot(root: string): Tree {
   const out: Tree = {};
   const walk = (path: string, rel: string): void => {
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink()) {
-      out[rel] = `link:${readlinkSync(path)}`;
-    } else if (stat.isDirectory()) {
-      out[rel] = `dir:${(stat.mode & 0o777).toString(8)}`;
-      for (const name of readdirSync(path).sort()) {
-        walk(join(path, name), `${rel}/${name}`);
+    // Open first, then fstat/read through the same fd: no check-then-use gap
+    // between a stat and a later path-based read. O_NOFOLLOW means a symlink
+    // is never followed (ELOOP); it is recorded as its own link entry, so a
+    // dangling or looping link snapshots the same as a live one.
+    let fd: number;
+    try {
+      fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ELOOP") {
+        out[rel] = `link:${readlinkSync(path)}`;
+        return;
       }
-    } else {
-      out[rel] =
-        `file:${(stat.mode & 0o777).toString(8)}:${readFileSync(path, "utf8")}`;
+      throw err;
+    }
+    try {
+      const stat = fstatSync(fd);
+      const mode = (stat.mode & 0o777).toString(8);
+      if (stat.isDirectory()) {
+        out[rel] = `dir:${mode}`;
+        for (const name of readdirSync(path).sort()) {
+          walk(join(path, name), `${rel}/${name}`);
+        }
+      } else if (stat.isFile()) {
+        out[rel] = `file:${mode}:${readFileSync(fd, "utf8")}`;
+      } else {
+        out[rel] = `other:${mode}`;
+      }
+    } finally {
+      closeSync(fd);
     }
   };
   walk(root, "");
@@ -302,6 +323,51 @@ afterEach(() => {
     // ignore
   }
   rmSync(dir, { recursive: true, force: true });
+});
+
+// --- snapshot fixture ------------------------------------------------------
+
+describe("snapshot fixture helper", () => {
+  test("records file mode+content, dir mode, and symlinks without following them", () => {
+    const file = join(dir, "plain.txt");
+    writeFileSync(file, "hello", { mode: 0o640 });
+    chmodSync(file, 0o640);
+    mkdirSync(join(dir, "sub"), { mode: 0o750 });
+    chmodSync(join(dir, "sub"), 0o750);
+    writeFileSync(join(dir, "sub", "inner.txt"), "inner");
+    symlinkSync(file, join(dir, "to-file"));
+    symlinkSync(join(dir, "sub"), join(dir, "to-dir"));
+    symlinkSync(join(dir, "missing"), join(dir, "dangling"));
+    symlinkSync(join(dir, "loop-b"), join(dir, "loop-a"));
+    symlinkSync(join(dir, "loop-a"), join(dir, "loop-b"));
+
+    const snap = snapshot(dir);
+
+    expect(snap["/plain.txt"]).toBe("file:640:hello");
+    expect(snap["/sub"]).toBe("dir:750");
+    expect(snap["/sub/inner.txt"]).toMatch(/^file:\d+:inner$/);
+    expect(snap["/to-file"]).toBe(`link:${file}`);
+    expect(snap["/to-dir"]).toBe(`link:${join(dir, "sub")}`);
+    expect(snap["/dangling"]).toBe(`link:${join(dir, "missing")}`);
+    expect(snap["/loop-a"]).toBe(`link:${join(dir, "loop-b")}`);
+    expect(snap["/loop-b"]).toBe(`link:${join(dir, "loop-a")}`);
+    // Symlink targets are never descended into.
+    expect(Object.keys(snap).some((k) => k.startsWith("/to-dir/"))).toBe(false);
+  });
+
+  test("detects a file swapped for a symlink at the same path", () => {
+    const target = join(dir, "target.txt");
+    const swapped = join(dir, "swapped.txt");
+    writeFileSync(target, "same");
+    writeFileSync(swapped, "same");
+    const before = snapshot(dir);
+
+    rmSync(swapped);
+    symlinkSync(target, swapped);
+
+    expect(snapshot(dir)).not.toEqual(before);
+    expect(snapshot(dir)["/swapped.txt"]).toBe(`link:${target}`);
+  });
 });
 
 // --- library entry points --------------------------------------------------

@@ -677,7 +677,7 @@ describe("U3 startup cutover: stop across publication", () => {
   test("a startup that publishes between stop's discovery read and its marker check is stopped, not ignored", async () => {
     let publishedPid = 0;
     setStopHook(rosterPath, async (phase) => {
-      expect(phase).toBe("after-marker-check");
+      if (phase !== "after-marker-check") return;
       const handle = await ensureServer(rosterPath, {
         readinessBudgetMs: 10_000,
       });
@@ -859,5 +859,179 @@ describe("U3 startup cutover: publication vs a foreign discovery record", () => 
     expect(out.error).toBeUndefined();
     expect(readDiscovery(rosterPath)?.pid).toBe(out.pid as number);
     expect(isAlive(foreign.pid as number)).toBe(true);
+  });
+});
+
+// --- PR 323 blockers: stop cleanup is generation-exact; the provisional write is
+// --- inside the abort scope ----------------------------------------------------
+
+describe("U3 startup cutover: stop never unlinks a successor's discovery", () => {
+  function successorFields(password = "successor-secret") {
+    return {
+      ...foreignRecord(password),
+      port: 4999,
+      spawnConfig: {},
+      baseUrl: "http://127.0.0.1:4999",
+    };
+  }
+
+  test("control: with no replacement the normal stop still removes its own record", async () => {
+    const out = await ensureWith(() => {});
+    expect(out.error).toBeUndefined();
+    let fired = false;
+    setStopHook(rosterPath, (phase) => {
+      if (phase === "before-record-cleanup") fired = true;
+    });
+    expect(await stopServer(rosterPath)).toEqual({ stopped: true });
+    expect(fired).toBe(true);
+    expect(await waitUntilDead(out.pid as number)).toBe(true);
+    expect(readDiscovery(rosterPath)).toBeNull();
+  });
+
+  test("a successor published while the old daemon was being stopped is preserved, and stop does not claim an all-clear", async () => {
+    const out = await ensureWith(() => {});
+    setStopHook(rosterPath, (phase) => {
+      if (phase === "before-record-cleanup") {
+        writeDiscovery(rosterPath, successorFields());
+      }
+    });
+    const err = await stopServer(rosterPath).then(
+      () => undefined,
+      (e: Error) => e,
+    );
+    expect(err?.message).toContain(rosterPath);
+    expect(err?.message).toMatch(/different server/);
+    expect(err?.message).not.toContain("successor-secret");
+    expect(await waitUntilDead(out.pid as number)).toBe(true); // old one did stop
+    const kept = readDiscovery(rosterPath);
+    expect(kept?.pid).toBe(foreign.pid as number);
+    expect(kept?.password).toBe("successor-secret");
+    expect(isAlive(foreign.pid as number)).toBe(true);
+  });
+
+  test("a stale record's cleanup does not unlink a successor that appeared meanwhile", async () => {
+    writeDiscovery(rosterPath, {
+      port: 4998,
+      pid: 2_147_483_000,
+      identity: "bogus-dead-identity",
+      password: "stale-secret",
+      spawnConfig: {},
+      baseUrl: "http://127.0.0.1:4998",
+    });
+    setStopHook(rosterPath, (phase) => {
+      if (phase === "before-record-cleanup") {
+        writeDiscovery(rosterPath, successorFields());
+      }
+    });
+    const err = await stopServer(rosterPath).then(
+      () => undefined,
+      (e: Error) => e,
+    );
+    expect(err?.message).toMatch(/different server/);
+    expect(readDiscovery(rosterPath)?.password).toBe("successor-secret");
+  });
+
+  test("a record with the same pid and identity but a different credential is a different generation", async () => {
+    const out = await ensureWith(() => {});
+    const original = readDiscovery(rosterPath);
+    expect(original).not.toBeNull();
+    setStopHook(rosterPath, (phase) => {
+      if (phase === "before-record-cleanup" && original) {
+        writeDiscovery(rosterPath, { ...original, password: "rotated-secret" });
+      }
+    });
+    await expect(stopServer(rosterPath)).rejects.toThrow(/different server/);
+    expect(await waitUntilDead(out.pid as number)).toBe(true);
+    expect(readDiscovery(rosterPath)?.password).toBe("rotated-secret");
+  });
+
+  test("an unreadable record at cleanup time is treated as someone else's and left alone", async () => {
+    await ensureWith(() => {});
+    setStopHook(rosterPath, (phase) => {
+      if (phase === "before-record-cleanup") {
+        writeFileSync(discoveryFilePath(rosterPath), "{ half-written");
+      }
+    });
+    await expect(stopServer(rosterPath)).rejects.toThrow(/different server/);
+    expect(existsSync(discoveryFilePath(rosterPath))).toBe(true);
+  });
+});
+
+describe("U3 startup cutover: a failed provisional write is inside the abort scope", () => {
+  /** Makes writeProvisional fail deterministically (EISDIR): a directory sits
+   * where the record file would go. It is NOT ours and must survive. */
+  function blockProvisionalWrite(): void {
+    mkdirSync(provisionalFilePath(rosterPath), { recursive: true });
+  }
+
+  test("the verified owned child is terminated, nothing is published, the blocker is untouched", async () => {
+    blockProvisionalWrite();
+    const phases: string[] = [];
+    const spy = spyOnSignals();
+    let out: Awaited<ReturnType<typeof ensureWith>>;
+    try {
+      out = await ensureWith((phase) => {
+        phases.push(phase);
+      });
+    } finally {
+      spy.restore();
+    }
+    expect(out.error).toBeDefined();
+    expect(out.error?.message).not.toMatch(/was stopped/i);
+    expect(phases).toEqual(["lock-held", "after-recovery"]); // never got further
+    // Exactly one group SIGTERM, at the child we spawned.
+    expect(spy.signals).toHaveLength(1);
+    const first = spy.signals[0];
+    expect(first?.sig).toBe("SIGTERM");
+    const childPid = -(first?.target as number);
+    killList.push(childPid);
+    expect(await waitUntilDead(childPid)).toBe(true);
+    expect(existsSync(discoveryFilePath(rosterPath))).toBe(false);
+    expect(existsSync(lockFilePath(rosterPath))).toBe(false);
+    expect(existsSync(provisionalFilePath(rosterPath))).toBe(true); // foreign blocker
+  });
+
+  test("if termination is uncertain it says so, does NOT claim a retained record, and leaks no secret", async () => {
+    blockProvisionalWrite();
+    const signals: Array<{ target: number; signal: string }> = [];
+    setRecoveryEnvForTests({
+      kill: (target, signal) => {
+        signals.push({ target, signal });
+      },
+      graceMs: 20,
+      pollMs: 2,
+    });
+    const out = await ensureWith(() => {});
+    setRecoveryEnvForTests(undefined);
+    for (const s of signals) killList.push(-s.target);
+    expect(out.error).toBeDefined();
+    const message = out.error?.message ?? "";
+    expect(message).toMatch(/could not be confirmed terminated/);
+    expect(message).toMatch(/no recovery record exists/);
+    expect(message).not.toMatch(/recovery record was kept/);
+    expect(message).toMatch(/independently identify/);
+    expect(signals.map((s) => s.signal)).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(existsSync(discoveryFilePath(rosterPath))).toBe(false);
+    expect(existsSync(lockFilePath(rosterPath))).toBe(false);
+    expect(existsSync(provisionalFilePath(rosterPath))).toBe(true); // foreign blocker
+  });
+
+  test("control: an unconfirmed abort that DID write its record still says it was kept", async () => {
+    const signals: Array<{ target: number; signal: string }> = [];
+    setRecoveryEnvForTests({
+      kill: (target, signal) => {
+        signals.push({ target, signal });
+      },
+      graceMs: 20,
+      pollMs: 2,
+    });
+    const out = await ensureWith((phase) => {
+      if (phase === "provisional-written") SHARED_REPOINT();
+      if (phase === "before-publish") SHARED_REPOINT();
+    });
+    setRecoveryEnvForTests(undefined);
+    for (const s of signals) killList.push(-s.target);
+    expect(out.error?.message).toMatch(/recovery record was kept/);
+    expect(out.error?.message).not.toMatch(/no recovery record exists/);
   });
 });

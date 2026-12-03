@@ -150,13 +150,13 @@ function resolveExplicitOverride(
 ): string {
   if (override.includes("://")) {
     throw new Error(
-      `space-bus: ${sourceLabel} must be an absolute path or start with ~ (got a URL: ${override})`,
+      `space-bus: ${sourceLabel} must be an absolute path or start with ~ (the value is a URL; it is not echoed because it may carry credentials)`,
     );
   }
   const expanded = expandHome(override);
   if (!expanded.startsWith("/")) {
     throw new Error(
-      `space-bus: ${sourceLabel} must be an absolute path or start with ~ (got: ${override})`,
+      `space-bus: ${sourceLabel} must be an absolute path or start with ~ (the value is a relative path; it is not echoed)`,
     );
   }
   return existsSync(expanded) ? realpathSync(expanded) : expanded;
@@ -223,9 +223,9 @@ export function readRosterAtPath(manifestPath: string): RosterManifest {
   let json: unknown;
   try {
     json = JSON.parse(raw);
-  } catch (err) {
+  } catch {
     throw new Error(
-      `space-bus: roster at ${manifestPath} is not valid JSON: ${(err as Error).message}`,
+      `space-bus: roster at ${manifestPath} is not valid JSON (parse detail withheld: it can echo file contents) — fix the file's syntax`,
     );
   }
   const parsed = parseRosterManifest(json);

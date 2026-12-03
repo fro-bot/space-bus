@@ -99,10 +99,10 @@ export function readRegistry():
   let json: unknown;
   try {
     json = JSON.parse(raw);
-  } catch (err) {
+  } catch {
     return {
       ok: false,
-      error: `space-bus: registry at ${target} is not valid JSON: ${String(err)}`,
+      error: `space-bus: registry at ${target} is not valid JSON (parse detail withheld: it can echo file contents) — fix or remove the file`,
     };
   }
   const parsed = registryFileSchema.safeParse(json);
@@ -352,10 +352,10 @@ function openAndValidateRosterFile(rosterPath: string): Result {
     let json: unknown;
     try {
       json = JSON.parse(raw);
-    } catch (err) {
+    } catch {
       return {
         ok: false,
-        error: `space-bus: roster path ${rosterPath} is not valid JSON: ${String(err)}`,
+        error: `space-bus: roster path ${rosterPath} is not valid JSON (parse detail withheld: it can echo file contents) — fix the file's syntax`,
       };
     }
 

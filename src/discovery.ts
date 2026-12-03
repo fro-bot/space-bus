@@ -184,6 +184,39 @@ export function removeDiscoveryIfMatches(
   }
 }
 
+/**
+ * Generation-exact compare-and-delete for a caller that acted on ONE specific
+ * discovery record (e.g. `stopServer`). Unlinks only if the record on disk is
+ * still that exact generation: same pid, identity, credential, port and
+ * baseUrl. Returns:
+ *  - `removed`: it matched and was unlinked;
+ *  - `absent`: there is no record any more (nothing to clean);
+ *  - `replaced`: a different or unreadable record is there — left untouched.
+ * Not atomic (read, compare, then unlink): a successor that lands in that gap is
+ * still lost. That window is the same one `removeDiscoveryIfMatches` documents.
+ */
+export function removeDiscoveryIfExact(
+  rosterPath: string,
+  expected: DiscoveryFile,
+): "removed" | "absent" | "replaced" {
+  const current = readDiscovery(rosterPath);
+  if (current === null) {
+    // Unparsable-but-present is someone's in-flight or foreign write: keep it.
+    return existsSync(discoveryFilePath(rosterPath)) ? "replaced" : "absent";
+  }
+  if (
+    current.pid !== expected.pid ||
+    current.identity !== expected.identity ||
+    current.password !== expected.password ||
+    current.port !== expected.port ||
+    current.baseUrl !== expected.baseUrl
+  ) {
+    return "replaced";
+  }
+  removeDiscovery(rosterPath);
+  return "removed";
+}
+
 // --- Live endpoint attach (pure read-path, used by config.ts and server.ts) --
 
 // Re-exported for existing Node-side importers (config.ts, server.ts) — the

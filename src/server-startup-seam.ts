@@ -35,7 +35,10 @@ export function setStartupHook(
 export type StopPhase =
   /** `stopServer` saw no discovery and a negative startup-marker check; it has
    * not yet re-read discovery. */
-  "after-marker-check";
+  | "after-marker-check"
+  /** The server `stopServer` targeted is stopped (or was stale); its discovery
+   * record has not yet been cleaned up. */
+  | "before-record-cleanup";
 
 export type StopHook = (phase: StopPhase) => void | Promise<void>;
 
