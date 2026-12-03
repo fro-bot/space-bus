@@ -278,10 +278,19 @@ describe("mcp.ts source-text parity guard", () => {
   test("the factories' context resolver is mcpLoadContext, never a bare loadContext()", () => {
     // Every roster-bearing tool must resolve through mcpLoadContext, or the
     // SPACE_BUS_MCP_SPAWN gate would be bypassed for that tool.
-    const bareLoadContextCalls = mcpSource.match(/[^.\w]loadContext\(\)/g);
-    expect(bareLoadContextCalls).not.toBeNull();
-    // Only the one call inside mcpLoadContext() itself.
-    expect(bareLoadContextCalls).toHaveLength(1);
+    // Directory-based loadContext() re-resolves the roster path; mcp.ts
+    // resolves ONE path per call and loads from it (loadContextForRosterPath),
+    // so no bare loadContext( call may exist at all.
+    expect(mcpSource).not.toMatch(/[^.\w]loadContext\(/);
+    expect(mcpSource).toMatch(/loadContextForRosterPath\(rosterPath\)/);
     expect(mcpSource).toMatch(/mcpLoadContext\(rosterName\)/);
+  });
+
+  test("every ensure() call in mcp.ts follows selectRosterTarget (target classified before any lifecycle I/O)", () => {
+    const gated = mcpSource.match(
+      /selectRosterTarget\(rosterPath, "mcp"\);[\s\S]*?await ensure\(/g,
+    );
+    expect(gated).toHaveLength(2);
+    expect(mcpSource.match(/await ensure\(/g)).toHaveLength(2);
   });
 });

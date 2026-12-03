@@ -76,10 +76,13 @@ All `bus_*` tools except `bus_registry` accept an optional `roster` param (a reg
 
 ## Managed server
 
-Two roster modes for `server`, mutually exclusive:
+Choose exactly one target per roster:
 
 - `server.baseUrl` — externally-managed, attach-only. Today's default behavior: you start `opencode serve`/`harness serve` yourself; the plugin just connects.
 - `server.managed` — plugin-managed lifecycle. The plugin spawns and supervises the server for you.
+- `server.shared` — designates an independently managed v2 service by its registration file, for example `"shared": { "registrationPath": "/absolute/path/to/registration.json" }`. Set this in the roster file yourself; do not include a URL, port or password. You can register this roster and edit its projects offline. **Task delegation to this target is not yet supported.** Space Bus refuses the operation rather than attaching to an old v1 daemon or choosing another roster.
+
+Before switching a managed v1 roster to shared v2, finish or cancel outstanding work, stop the v1 server, and uninstall its service if installed. Once the roster designates shared v2, Space Bus refuses lifecycle commands, including `stop` and `service uninstall`. To roll back, restore the original v1 roster; downgrading the package does not migrate sessions or safely clean up old services.
 
 ```json
 {
@@ -111,6 +114,10 @@ MCP is attach-only by default — it never spawns. Set `SPACE_BUS_MCP_SPAWN=1` i
 Security posture: each spawn gets a freshly generated password (never reused, never in argv, never logged); the loopback guard travels with the discovery handshake, so an attached endpoint is re-validated as localhost-only regardless of source. Same-user process compromise is out of scope — anyone who can read your state dir or ptrace the child already has what they need.
 
 Programmatic consumers (e.g. Mothership) that want to drive the lifecycle directly without the CLI can import `@fro.bot/space-bus/managed-server` (Node-only; `ensureServer`/`serverStatus`/`stopServer`).
+
+If `stopServer` detects a startup in progress before discovery is published, it rejects rather than returning `{ stopped: false }`. The CLI reports the error on stderr and exits with status 1. Retry `stop` after startup finishes; do not treat this error as confirmation that the daemon is stopped.
+
+If `ensureServer` finds a provisional startup record but cannot establish ownership or confirm termination, it can refuse to start a replacement and leave the record in place. A wrapper can exit while another process in its group still holds the port. Do not signal a process based on its recorded PID alone. If you cannot independently identify the daemon, leave the process and record untouched and investigate. Retry after resolving the recovery condition described in the error.
 
 ## `space-bus service` (macOS, launchd v1)
 

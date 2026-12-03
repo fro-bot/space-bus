@@ -53,7 +53,7 @@ export async function setupV2(ctx: V2SetupContext): Promise<void> {
   // and message identity but no directory, and process.cwd() is the server's
   // launch directory. The target project's location is never the owner.
   const directory = ctx.location.directory;
-  const definitions = makeBusTools(directory).map(
+  const definitions = makeBusTools(directory, "v2").map(
     (busTool): V2ToolDefinition => ({
       name: busTool.name,
       description: busTool.description,

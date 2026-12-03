@@ -24,22 +24,37 @@ import {
   attachLive,
   captureIdentity,
   closeQuietly,
+  type DiscoveryFile,
+  discoveryFilePath,
   inspectLive,
   isAlive,
   type LockHandle,
   lockFilePath,
   logFilePath,
+  provisionalFilePath,
   readDiscovery,
   readLockFile,
   readProvisional,
   releaseLock,
-  removeDiscovery,
+  removeDiscoveryIfExact,
   removeDiscoveryIfMatches,
   removeProvisional,
   verifyIdentity,
   writeDiscovery,
   writeProvisional,
 } from "./discovery";
+import {
+  assertLifecycleAllowed,
+  gateReadOnly,
+  lifecycleRefusal,
+} from "./lifecycle-gate";
+import { runStartupHook, runStopHook } from "./server-startup-seam";
+import {
+  inspectStartup,
+  ownershipOf,
+  reapOrphanedProvisional,
+  terminateOwnChild,
+} from "./startup-recovery";
 
 const DEFAULT_READINESS_BUDGET_MS = 15_000;
 const DEFAULT_LOCK_WAIT_BUDGET_MS = 15_000;
@@ -231,44 +246,18 @@ function signalGroupOnly(pid: number, sig: NodeJS.Signals): boolean {
   }
 }
 
-function killIdentifiedProcess(
-  pid: number,
-  identity: string | null | undefined,
-): void {
-  try {
-    // Empty-string identity happens when captureIdentity failed at spawn
-    // time (e.g. `ps` unavailable) and the provisional/discovery record
-    // stored "" as a placeholder — treat it the same as null (no identity
-    // to verify) rather than failing verifyIdentity and silently skipping
-    // the kill.
-    if (identity !== null && identity !== undefined && identity !== "") {
-      if (verifyIdentity(pid, identity)) signalGroup(pid, "SIGTERM");
-      return;
-    }
-    // No identity to verify — this pid might be a RECYCLED one now
-    // belonging to an unrelated process. Group-signaling it would risk
-    // SIGTERM-ing that unrelated process's entire subtree (worse blast
-    // radius than the old bare-pid kill). Fall back to a narrow bare-pid
-    // signal instead — only safe for a pid the caller knows is fresh (see
-    // doc comment above), and even then the blast radius stays bounded to
-    // the single pid.
-    process.kill(pid, "SIGTERM");
-  } catch {
-    // Best-effort: already gone, or signalGroup rethrew EPERM (group
-    // exists but we lack permission to signal it) — either way this is a
-    // fire-and-forget cleanup path (readiness-failure/orphan-reap), not
-    // somewhere a throw is appropriate.
-  }
-}
-
 /**
  * Attach-only: reads discovery, verifies the recorded pid is alive with a
  * matching identity, and that the discovered baseUrl passes the loopback
  * guard. Never spawns. Delegates to discovery.ts's pure read-path (also
  * used directly by config.ts's managed loadContext, to avoid a
  * config->server->config cycle since server.ts imports config.ts already).
+ *
+ * Gated like every lifecycle verb: `attachLive` can reap a stale record, so a
+ * v2/ambiguous/unverifiable roster is refused (throws) before discovery is read.
  */
 export function attachServer(rosterPath: string): ServerHandle | null {
+  assertLifecycleAllowed(rosterPath, "attach");
   return attachLive(rosterPath);
 }
 
@@ -296,6 +285,9 @@ async function waitForDiscoveryOrFail(
   const deadline = Date.now() + budgetMs;
   const lockPath = lockFilePath(rosterPath);
   while (Date.now() < deadline) {
+    // attachOrRefuse below can reap a stale record: re-check eligibility each
+    // poll, since the roster may have been repointed while we waited.
+    assertLifecycleAllowed(rosterPath, "wait for the managed server");
     // Check discovery first: the winner writes discovery BEFORE releasing
     // the lock on the success path (see spawnAndWaitReady/ensureServer), so
     // checking discovery ahead of the lock-liveness check below can't
@@ -409,7 +401,6 @@ async function waitForReadiness(
   rosterPath: string,
   password: string,
   pid: number,
-  identity: string | null,
   child: ChildProcess,
   budgetMs: number,
 ): Promise<{ port: number; baseUrl: string }> {
@@ -434,7 +425,6 @@ async function waitForReadiness(
 
   if (lineResult === null) {
     const diedEarly = childDied(child, pid);
-    killIdentifiedProcess(pid, identity);
     throw redactedReadinessError(
       rosterPath,
       password,
@@ -460,7 +450,8 @@ async function waitForReadiness(
 
   if (outcome === "ready") return { port, baseUrl };
 
-  killIdentifiedProcess(pid, identity);
+  // No signalling here: the caller (`abortStartup`) is the single place that
+  // terminates and confirms the child, so it is never signalled twice.
   if (outcome === "died") {
     throw redactedReadinessError(
       rosterPath,
@@ -482,71 +473,237 @@ async function waitForReadiness(
   );
 }
 
-// A provisional record with an empty/missing identity is only safe to
-// direct-kill (no identity to verify) if it's fresh enough that the pid is
-// still overwhelmingly likely to be the process we spawned, not something
-// the OS recycled the pid to later. A just-spawned child that failed
-// readiness is always well under this window; a provisional record left
-// behind by a long-dead parent and reaped much later may not be.
-const PROVISIONAL_FRESH_WINDOW_MS = 5_000;
+/** What a startup owns and may therefore clean up: its child and the
+ * provisional record it wrote. Anything else on disk is someone else's. */
+interface StartupOwn {
+  pid: number;
+  identity: string | null;
+  password: string;
+}
+
+/** The effective spawn settings a roster's `managed` block yields. */
+interface SpawnSettings {
+  command: string[];
+  cwd: string;
+  port: number;
+}
+
+function spawnSettings(
+  rosterPath: string,
+  managed: ManagedServerConfig,
+): SpawnSettings {
+  return {
+    command:
+      managed.command && managed.command.length > 0
+        ? managed.command
+        : ["harness", "serve"],
+    cwd: managed.cwd ?? dirname(rosterPath),
+    port: managed.port ?? 0,
+  };
+}
+
+type Startable =
+  | { ok: true; managed: ManagedServerConfig }
+  | { ok: false; error: Error };
 
 /**
- * Reaps a leftover provisional-spawn record left by a parent that died
- * between spawn and writing full discovery (finding 7). If the recorded
- * pid+identity still verifies live, it's killed (best-effort) before we
- * proceed to spawn a fresh child; either way the stale provisional record
- * is removed so it can't wedge future ensures.
- *
- * Safety: an empty/missing identity means we can't verify the pid before
- * killing it. That's acceptable for a pid known to be fresh (see
- * killIdentifiedProcess's readiness-path caller) but not here — this
- * record may be arbitrarily old (parent died, and reaping happens on the
- * next ensure, possibly much later), so an unverifiable pid is skipped
- * unless `since` shows it's still within the fresh window. Leaking a rare
- * orphan process is safer than killing a recycled, unrelated one.
+ * Whether a roster may START or PUBLISH a managed daemon right now: it must be
+ * mutation-eligible (not v2/ambiguous/unverifiable) AND currently parse as a v1
+ * MANAGED roster. Unlike the stop/uninstall gate, a missing roster, an external
+ * (`baseUrl`) roster or a v1-schema-invalid block are NOT eligible here: there
+ * is nothing valid to spawn from. Never throws; messages carry only the roster
+ * path.
  */
-function reapOrphanedProvisional(rosterPath: string): void {
-  const provisional = readProvisional(rosterPath);
-  if (!provisional) return;
-  // A discovery record sharing this pid is only "legitimate ownership" (as
-  // opposed to a stale/corrupt discovery left behind by something else) if
-  // it's actually live/attachable — checking pid equality alone would skip
-  // the kill for an orphan whose discovery record happens to share a pid
-  // without being verifiably that same live process.
-  const discovery = readDiscovery(rosterPath);
+function checkStartable(rosterPath: string): Startable {
+  const refusal = lifecycleRefusal(rosterPath, "start the managed server");
+  if (refusal !== null) {
+    return { ok: false, error: new Error(`space-bus: ${refusal}`) };
+  }
+  let managed: ManagedServerConfig | undefined;
+  try {
+    managed = readManifest(rosterPath).server.managed;
+  } catch {
+    return {
+      ok: false,
+      error: new Error(
+        `space-bus: cannot start the managed server: roster at ${rosterPath} is missing, unreadable or not a valid v1 roster — nothing was started or published`,
+      ),
+    };
+  }
+  if (managed === undefined) {
+    return {
+      ok: false,
+      error: new Error(
+        `space-bus: cannot start the managed server: roster at ${rosterPath} designates an externally-managed server (server.baseUrl), not a plugin-spawned one — nothing was started or published`,
+      ),
+    };
+  }
+  return { ok: true, managed };
+}
+
+/** Removes the provisional record only if it is still the one this startup
+ * wrote (same pid, identity and password). A successor's or foreign record
+ * — or an unreadable one — is left alone. Read-then-unlink, not atomic. */
+function isOwnProvisional(rosterPath: string, own: StartupOwn): boolean {
+  const current = readProvisional(rosterPath);
+  return (
+    current !== null &&
+    current.pid === own.pid &&
+    current.identity === (own.identity ?? "") &&
+    current.password === own.password
+  );
+}
+
+function removeOwnProvisional(rosterPath: string, own: StartupOwn): void {
+  if (isOwnProvisional(rosterPath, own)) removeProvisional(rosterPath);
+}
+
+/**
+ * Aborts this startup: terminates its own child and, only once that is
+ * CONFIRMED, drops its own provisional record, then throws `error`. If death
+ * cannot be confirmed the provisional record is kept as recovery evidence (the
+ * next ensure re-verifies and reaps it) and the thrown error says so — it never
+ * claims the child was stopped.
+ */
+async function abortStartup(
+  rosterPath: string,
+  own: StartupOwn,
+  child: ChildProcess,
+  error: Error,
+): Promise<never> {
+  if (await terminateOwnChild(child, own)) {
+    removeOwnProvisional(rosterPath, own);
+    throw error;
+  }
+  // Only claim a retained record if matching durable evidence really exists
+  // (the provisional write may be what failed).
+  const guidance = isOwnProvisional(rosterPath, own)
+    ? "its recovery record was kept so the next serve/ensure can re-verify and reap it"
+    : `no recovery record exists for it, so nothing will reap it automatically: check pid ${own.pid} and stop it yourself only if you can independently identify it as this roster's managed daemon`;
+  throw new Error(
+    `${error.message} — in addition, the started child (pid ${own.pid}) could not be confirmed terminated; ${guidance}`,
+  );
+}
+
+/** Why a startup that is ready to publish must not: the roster is no longer a
+ * startable v1 managed roster, its effective spawn settings changed since we
+ * spawned, or a record that is not positively stale has appeared where ours
+ * would go. Null when publishing is fine. */
+function publishRefusal(
+  rosterPath: string,
+  ownPid: number,
+  spawned: SpawnSettings,
+): Error | null {
+  const startable = checkStartable(rosterPath);
+  if (!startable.ok) return startable.error;
+  const current = spawnSettings(rosterPath, startable.managed);
+  if (JSON.stringify(current) !== JSON.stringify(spawned)) {
+    return new Error(
+      `space-bus: not publishing the managed server for roster ${rosterPath}: its managed spawn settings changed while it was starting`,
+    );
+  }
+  // Only a POSITIVELY stale record (pid ESRCH, or alive with a readable
+  // identity that differs from the recorded non-empty one) may be replaced. A
+  // live record, or one whose owner cannot be verified (no recorded identity,
+  // unreadable identity, uncertain probe), is someone else's: preserve it.
+  const existing = readDiscovery(rosterPath);
   if (
-    discovery &&
-    discovery.pid === provisional.pid &&
-    verifyIdentity(discovery.pid, discovery.identity)
+    existing &&
+    existing.pid !== ownPid &&
+    ownershipOf(existing.pid, existing.identity) !== "dead"
   ) {
-    removeProvisional(rosterPath);
-    return;
+    return new Error(
+      `space-bus: not publishing the managed server for roster ${rosterPath}: a discovery record for a different server that is live or cannot be verified as stale appeared while it was starting; that record was left unchanged`,
+    );
   }
-  const hasIdentity =
-    provisional.identity !== null &&
-    provisional.identity !== undefined &&
-    provisional.identity !== "";
-  const isFresh = Date.now() - provisional.since < PROVISIONAL_FRESH_WINDOW_MS;
-  if (hasIdentity || isFresh) {
-    killIdentifiedProcess(provisional.pid, provisional.identity);
+  return null;
+}
+
+/** Rejects when the child's async 'error' event fires, until readiness settles. */
+function watchSpawnError(
+  readiness: Promise<unknown>,
+  getError: () => Error | undefined,
+  describe: (err: Error) => Error,
+): Promise<never> {
+  return new Promise<never>((_resolve, reject) => {
+    const check = setInterval(() => {
+      const err = getError();
+      if (err) {
+        clearInterval(check);
+        reject(describe(err));
+      }
+    }, POLL_INTERVAL_MS);
+    // .finally() re-throws readiness's rejection into a NEW promise chain
+    // — attach a no-op .catch so that chain can't become an unhandled
+    // rejection (the original `readiness` promise is still properly
+    // awaited/handled via Promise.race by the caller).
+    readiness.finally(() => clearInterval(check)).catch(() => {});
+  });
+}
+
+/**
+ * Publication point. The provisional record stays until discovery is written,
+ * so the child is never untracked. Everything here — the seam hook, the
+ * re-validation and the write — is inside one cleanup scope: any failure
+ * aborts via `abortStartup`.
+ */
+async function publishStartup(
+  rosterPath: string,
+  own: StartupOwn,
+  child: ChildProcess,
+  spawned: SpawnSettings,
+  ready: { port: number; baseUrl: string },
+): Promise<ServerHandle> {
+  try {
+    await runStartupHook(rosterPath, "before-publish");
+    const refusal = publishRefusal(rosterPath, own.pid, spawned);
+    if (refusal !== null) throw refusal;
+    writeDiscovery(rosterPath, {
+      port: ready.port,
+      pid: own.pid,
+      identity: own.identity ?? captureIdentity(own.pid) ?? "",
+      password: own.password,
+      spawnConfig: spawned,
+      baseUrl: ready.baseUrl,
+      // rosterPath here is exactly the canonicalized path this function was
+      // already called with (ensureServer's argument, resolved upstream via
+      // resolveRosterPath) — no re-canonicalization.
+      rosterPath,
+    });
+  } catch (err) {
+    return abortStartup(rosterPath, own, child, err as Error);
   }
-  removeProvisional(rosterPath);
+  removeOwnProvisional(rosterPath, own);
+  return {
+    baseUrl: ready.baseUrl,
+    credentials: { username: "opencode", password: own.password },
+    pid: own.pid,
+    port: ready.port,
+  };
 }
 
 async function spawnAndWaitReady(
   rosterPath: string,
-  managedConfig: ManagedServerConfig,
   readinessBudgetMs: number,
 ): Promise<ServerHandle> {
-  reapOrphanedProvisional(rosterPath);
+  // Re-check eligibility immediately before the first mutation (the reap), and
+  // spawn from the roster as it is NOW, not as it was read earlier.
+  const startable = checkStartable(rosterPath);
+  if (!startable.ok) throw startable.error;
+  await reapOrphanedProvisional(rosterPath);
+  await runStartupHook(rosterPath, "after-recovery");
+
+  // Recovery awaits (bounded, but seconds): the roster may have been repointed
+  // or reconfigured meanwhile. Re-validate and derive the settings from the
+  // roster as it is NOW, immediately before spawning. Cleanup of an
+  // already-recorded, identity-verified orphan above is not a new spawn and is
+  // not undone; only the spawn is refused.
+  const fresh = checkStartable(rosterPath);
+  if (!fresh.ok) throw fresh.error;
 
   const password = randomBytes(32).toString("base64url");
-  const command =
-    managedConfig.command && managedConfig.command.length > 0
-      ? managedConfig.command
-      : ["harness", "serve"];
-  const cwd = managedConfig.cwd ?? dirname(rosterPath);
-  const requestedPort = managedConfig.port ?? 0;
+  const settings = spawnSettings(rosterPath, fresh.managed);
+  const { command, cwd, port: requestedPort } = settings;
   const logPath = logFilePath(rosterPath);
 
   const logFd = openSync(logPath, "w", 0o600);
@@ -588,19 +745,21 @@ async function spawnAndWaitReady(
   }
 
   const identity = captureIdentity(pid);
-  // Write a provisional record before the readiness wait — narrows the
-  // orphan window described in finding 7 (parent dies before full
-  // discovery is written).
-  writeProvisional(rosterPath, {
-    pid,
-    identity: identity ?? "",
-    password,
-    since: Date.now(),
-  });
+  const own: StartupOwn = { pid, identity, password };
 
-  let port: number;
-  let baseUrl: string;
+  let ready: { port: number; baseUrl: string };
   try {
+    // Write a provisional record before the readiness wait — narrows the
+    // orphan window described in finding 7 (parent dies before full
+    // discovery is written). INSIDE the abort scope: the child exists already,
+    // so a failed write must terminate it rather than leak it.
+    writeProvisional(rosterPath, {
+      pid,
+      identity: identity ?? "",
+      password,
+      since: Date.now(),
+    });
+    await runStartupHook(rosterPath, "provisional-written");
     // Race the spawn 'error' event against the readiness wait: a bad
     // command surfaces here promptly instead of only via readiness
     // timeout (or an unhandled 'error' event with no listener).
@@ -608,54 +767,24 @@ async function spawnAndWaitReady(
       rosterPath,
       password,
       pid,
-      identity,
       child,
       readinessBudgetMs,
     );
-    const spawnErrorWatch = new Promise<never>((_resolve, reject) => {
-      const check = setInterval(() => {
-        if (spawnError) {
-          clearInterval(check);
-          reject(
-            new Error(
-              `space-bus: failed to spawn managed server (command: ${command.join(" ")}, cwd: ${cwd}, roster: ${rosterPath}, log: ${logPath}): ${spawnError.message}`,
-            ),
-          );
-        }
-      }, POLL_INTERVAL_MS);
-      // .finally() re-throws readiness's rejection into a NEW promise chain
-      // — attach a no-op .catch so that chain can't become an unhandled
-      // rejection (the original `readiness` promise is still properly
-      // awaited/handled via Promise.race below).
-      readiness.finally(() => clearInterval(check)).catch(() => {});
-    });
-    const result = await Promise.race([readiness, spawnErrorWatch]);
-    port = result.port;
-    baseUrl = result.baseUrl;
-  } finally {
-    removeProvisional(rosterPath);
+    ready = await Promise.race([
+      readiness,
+      watchSpawnError(
+        readiness,
+        () => spawnError,
+        (err) =>
+          new Error(
+            `space-bus: failed to spawn managed server (command: ${command.join(" ")}, cwd: ${cwd}, roster: ${rosterPath}, log: ${logPath}): ${err.message}`,
+          ),
+      ),
+    ]);
+  } catch (err) {
+    return abortStartup(rosterPath, own, child, err as Error);
   }
-
-  const finalIdentity = identity ?? captureIdentity(pid) ?? "";
-  writeDiscovery(rosterPath, {
-    port,
-    pid,
-    identity: finalIdentity,
-    password,
-    spawnConfig: { command, cwd, port: requestedPort },
-    baseUrl,
-    // rosterPath here is exactly the canonicalized path this function was
-    // already called with (ensureServer's argument, resolved upstream via
-    // resolveRosterPath) — no re-canonicalization.
-    rosterPath,
-  });
-
-  return {
-    baseUrl,
-    credentials: { username: "opencode", password },
-    pid,
-    port,
-  };
+  return publishStartup(rosterPath, own, child, settings, ready);
 }
 
 /**
@@ -669,6 +798,10 @@ export async function ensureServer(
   rosterPath: string,
   options: EnsureServerOptions = {},
 ): Promise<ServerHandle> {
+  // U3 gate: a v2 shared/ambiguous/unverifiable roster is refused before ANY
+  // discovery inspection, lock, spawn or reap (including the first fast path).
+  assertLifecycleAllowed(rosterPath, "ensure the managed server");
+
   // Canonicalize once at the public boundary, before ANY stateDirFor/
   // manifest/spawn use below — mirrors config.ts's resolveRosterPath
   // existsSync?realpathSync pattern, so a library caller passing a
@@ -700,15 +833,17 @@ export async function ensureServer(
   }
 
   try {
+    await runStartupHook(rosterPath, "lock-held");
+    // The roster may have changed since the entry gate; attachOrRefuse below
+    // can reap a stale record, so re-check it is still a startable v1 managed
+    // roster before it.
+    const startable = checkStartable(rosterPath);
+    if (!startable.ok) throw startable.error;
     // Re-check under the lock: another process may have finished spawning
     // between our fast-path miss and acquiring the lock.
     const attached = attachOrRefuse(rosterPath);
     if (attached) return attached;
-    return await spawnAndWaitReady(
-      rosterPath,
-      manifest.server.managed,
-      readinessBudgetMs,
-    );
+    return await spawnAndWaitReady(rosterPath, readinessBudgetMs);
   } finally {
     releaseLock(lock as LockHandle);
   }
@@ -720,15 +855,22 @@ export async function ensureServer(
  * recorded at spawn time (R5b) — surfaced, not auto-corrected.
  */
 export function serverStatus(rosterPath: string): ServerStatus {
+  // U3 gate (read mode): a proven or ambiguous v2 designation is refused
+  // before discovery is read. A roster whose generation cannot be verified
+  // (unreadable / invalid JSON) may still be REPORTED on, but never reaped.
+  const { mayReap } = gateReadOnly(rosterPath, "report status");
+
   const discovery = readDiscovery(rosterPath);
   if (!discovery) {
     return { running: false };
   }
   if (!verifyIdentity(discovery.pid, discovery.identity)) {
-    removeDiscoveryIfMatches(rosterPath, {
-      pid: discovery.pid,
-      identity: discovery.identity,
-    });
+    if (mayReap) {
+      removeDiscoveryIfMatches(rosterPath, {
+        pid: discovery.pid,
+        identity: discovery.identity,
+      });
+    }
     return { running: false };
   }
 
@@ -764,10 +906,86 @@ export function serverStatus(rosterPath: string): ServerStatus {
   };
 }
 
+/** No committed discovery record is not "nothing to stop" while a startup holds
+ * the lock, has a live provisional child, or a retained recovery record's
+ * process group is still present or unprobeable: answering `stopped:false`
+ * would be a false all-clear. Throws an explicit, retryable error and changes
+ * (and signals) nothing. */
+function refuseWhileStarting(rosterPath: string): void {
+  const startup = inspectStartup(rosterPath);
+  if (startup === null) return;
+  if (startup.orphanGroupPid !== undefined) {
+    throw new Error(
+      `space-bus: a recovery record from an earlier start-up of roster ${rosterPath} names pid ${startup.orphanGroupPid}, whose leader is gone but whose process group is still present or cannot be probed; nothing was stopped or signalled. Work out what that process group is before acting; leave it and the record in place if you are unsure, and delete ${provisionalFilePath(rosterPath)} only once it is confirmed gone or unrelated`,
+    );
+  }
+  const who =
+    startup.holderPid !== undefined
+      ? `pid ${startup.holderPid} holds the spawn lock`
+      : startup.childPid !== undefined
+        ? `a started child (pid ${startup.childPid}) is not yet published`
+        : "a spawn lock was just created";
+  throw new Error(
+    `space-bus: a managed server is starting for roster ${rosterPath} (${who}); nothing was stopped and nothing was changed — retry stop once startup has finished`,
+  );
+}
+
+/**
+ * Recheck the generation after the stop wait. If it has changed, report the
+ * conflict rather than unlinking the replacement observed at cleanup.
+ * The final compare and unlink are not atomic (see removeDiscoveryIfExact).
+ */
+async function finishStop(
+  rosterPath: string,
+  discovery: DiscoveryFile,
+  stopped: boolean,
+): Promise<{ stopped: boolean }> {
+  await runStopHook(rosterPath, "before-record-cleanup");
+  if (removeDiscoveryIfExact(rosterPath, discovery) === "replaced") {
+    throw new Error(
+      `space-bus: stop for roster ${rosterPath} finished with the server it targeted (${stopped ? "stopped" : "found stale"}), but a different server's discovery record has since appeared; that record was not touched and that server was not stopped — run stop again to act on it`,
+    );
+  }
+  // A `stopped:false` answer ("nothing running") must rest on a clear
+  // observation, not just on the stale record having gone away. See
+  // `confirmNothingStarting` for the ordering argument.
+  if (!stopped) await confirmNothingStarting(rosterPath);
+  return { stopped };
+}
+
+/**
+ * After stale cleanup, check startup markers before checking discovery. The
+ * starter publishes before releasing its lock, so a successor can surface as
+ * either an in-progress startup or a published record. This observation does
+ * not prevent a future start; it does not hold the spawn lock.
+ */
+async function confirmNothingStarting(rosterPath: string): Promise<void> {
+  refuseWhileStarting(rosterPath);
+  await runStopHook(rosterPath, "after-final-marker-check");
+  if (
+    readDiscovery(rosterPath) !== null ||
+    existsSync(discoveryFilePath(rosterPath))
+  ) {
+    throw new Error(
+      `space-bus: stop for roster ${rosterPath} found nothing to stop, but a different server's discovery record appeared while it was checking; that record was not touched and that server was not stopped — run stop again to act on it`,
+    );
+  }
+}
+
+async function discoveryForStop(rosterPath: string) {
+  const first = readDiscovery(rosterPath);
+  if (first) return first;
+  refuseWhileStarting(rosterPath);
+  await runStopHook(rosterPath, "after-marker-check");
+  return readDiscovery(rosterPath);
+}
+
 export async function stopServer(
   rosterPath: string,
 ): Promise<{ stopped: boolean }> {
-  const discovery = readDiscovery(rosterPath);
+  assertLifecycleAllowed(rosterPath, "stop the managed server");
+
+  const discovery = await discoveryForStop(rosterPath);
   if (!discovery) return { stopped: false };
 
   if (!verifyIdentity(discovery.pid, discovery.identity)) {
@@ -776,8 +994,7 @@ export async function stopServer(
     // the child would otherwise leak, orphaned and still holding the
     // port — dead-wrapper parity with the supervision died-path reap.
     await reapSurvivingGroup(discovery.pid);
-    removeDiscovery(rosterPath);
-    return { stopped: false };
+    return finishStop(rosterPath, discovery, false);
   }
 
   const { pid } = discovery;
@@ -815,13 +1032,11 @@ export async function stopServer(
     // treat as already-gone (safe fallback). The genuine "already gone
     // between verify and signal" case is absorbed inside signalGroup and
     // surfaces as a dead read from waitForCompletion below, not here.
-    removeDiscovery(rosterPath);
-    return { stopped: true };
+    return finishStop(rosterPath, discovery, true);
   }
 
   if (await waitForCompletion(STOP_GRACE_MS)) {
-    removeDiscovery(rosterPath);
-    return { stopped: true };
+    return finishStop(rosterPath, discovery, true);
   }
 
   try {
@@ -831,13 +1046,11 @@ export async function stopServer(
       return { stopped: false };
     }
     // Unexpected non-EPERM throw (see the SIGTERM branch above).
-    removeDiscovery(rosterPath);
-    return { stopped: true };
+    return finishStop(rosterPath, discovery, true);
   }
 
   if (await waitForCompletion(STOP_GRACE_MS)) {
-    removeDiscovery(rosterPath);
-    return { stopped: true };
+    return finishStop(rosterPath, discovery, true);
   }
 
   // Survived SIGKILL too (shouldn't happen) — leave the discovery file so
@@ -1012,11 +1225,11 @@ async function superviseTick(
 ): Promise<SuperviseTickResult> {
   const st = tick.status(tick.rosterPath);
   if (!st.running) {
-    // serverStatus already ran Layer A compare-and-delete cleanup on this
-    // pid-gone path — no stale record remains. Best-effort reap of a
-    // surviving group (wrapper died, child orphaned) before exiting
-    // fail-closed; guarded against pid recycling (see reapSurvivingGroup).
-    await reapSurvivingGroup(tick.handle.pid);
+    // A dead wrapper does not authorize signalling its surviving children:
+    // status can report it dead even when the roster cannot be verified.
+    if (lifecycleRefusal(tick.rosterPath, "reap the managed server") === null) {
+      await reapSurvivingGroup(tick.handle.pid);
+    }
     return { kind: "outcome", outcome: { reason: "died" } };
   }
 
@@ -1090,6 +1303,8 @@ export async function superviseServer(
   handle: ServerHandle,
   opts: SuperviseServerOptions = {},
 ): Promise<SuperviseOutcome> {
+  assertLifecycleAllowed(rosterPath, "supervise the managed server");
+
   const intervalMs = opts.intervalMs ?? SUPERVISE_INTERVAL_MS;
   const tick = makeSuperviseTick(rosterPath, handle, opts);
   const doSleep = opts.sleep ?? sleep;

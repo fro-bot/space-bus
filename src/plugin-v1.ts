@@ -76,7 +76,7 @@ function attachV1JsonSchemaHook(field: unknown): void {
 }
 
 export async function serverV1(input: V1PluginInput): Promise<V1Hooks> {
-  const entries = makeBusTools(input.directory).map((busTool) => {
+  const entries = makeBusTools(input.directory, "v1").map((busTool) => {
     // A NEW shape on every call: these objects belong to this v1 definition
     // alone (see the header).
     const args = busTool.args(z);

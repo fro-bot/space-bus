@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { manifestSchema } from "./config";
+import { parseRosterManifest } from "./config";
 import {
   type RegistryEntry,
   type RegistryFile,
@@ -99,10 +99,10 @@ export function readRegistry():
   let json: unknown;
   try {
     json = JSON.parse(raw);
-  } catch (err) {
+  } catch {
     return {
       ok: false,
-      error: `space-bus: registry at ${target} is not valid JSON: ${String(err)}`,
+      error: `space-bus: registry at ${target} is not valid JSON (parse detail withheld: it can echo file contents) — fix or remove the file`,
     };
   }
   const parsed = registryFileSchema.safeParse(json);
@@ -352,18 +352,21 @@ function openAndValidateRosterFile(rosterPath: string): Result {
     let json: unknown;
     try {
       json = JSON.parse(raw);
-    } catch (err) {
+    } catch {
       return {
         ok: false,
-        error: `space-bus: roster path ${rosterPath} is not valid JSON: ${String(err)}`,
+        error: `space-bus: roster path ${rosterPath} is not valid JSON (parse detail withheld: it can echo file contents) — fix the file's syntax`,
       };
     }
 
-    const parsed = manifestSchema.safeParse(json);
-    if (!parsed.success) {
+    // v1 or v2: registration is metadata-only (a name -> path entry), so an
+    // existing operator-authored v2 roster registers like any other. Mixed or
+    // malformed v2 is refused, never read as v1.
+    const parsed = parseRosterManifest(json);
+    if (!parsed.ok) {
       return {
         ok: false,
-        error: `space-bus: roster path ${rosterPath} is not a valid spacebus.json — refusing to register: ${parsed.error.message}`,
+        error: `space-bus: roster path ${rosterPath} is not a valid spacebus.json — refusing to register: ${parsed.error}`,
       };
     }
   } finally {

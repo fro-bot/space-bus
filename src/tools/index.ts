@@ -4,7 +4,7 @@ import { makeBusRoster } from "./bus_roster";
 import { makeBusStatus } from "./bus_status";
 import { makeBusTask } from "./bus_task";
 import { makeBusWait } from "./bus_wait";
-import type { ContextResolver } from "./shared";
+import { type ContextResolver, makeDirectoryResolver } from "./shared";
 import type { BusTool } from "./spec";
 
 /**
@@ -34,7 +34,17 @@ export function makeBusContextTools(
  * No session seam for `bus_registry`: the plugin surfaces are
  * directory-first (R10), so its `use` action returns an actionable error
  * rather than silently no-op'ing. `use` stays MCP-only (mcp.ts).
+ *
+ * `controller` only selects the refusal text for a v2 shared-service roster
+ * (v1 host: cannot use it; v2 host: not supported yet); it changes no tool
+ * description, schema or v1 behavior.
  */
-export function makeBusTools(defaultDirectory?: string): BusTool[] {
-  return [...makeBusContextTools(defaultDirectory), makeBusRegistry()];
+export function makeBusTools(
+  defaultDirectory?: string,
+  controller: "v1" | "v2" = "v1",
+): BusTool[] {
+  return [
+    ...makeBusContextTools(defaultDirectory, makeDirectoryResolver(controller)),
+    makeBusRegistry(),
+  ];
 }

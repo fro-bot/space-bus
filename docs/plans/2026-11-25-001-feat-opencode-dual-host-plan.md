@@ -45,7 +45,7 @@ Space Bus-owned v2 service creation, persistence, supervision and stop belong to
 
 ## Context & research
 
-- `src/index.ts`, `src/tools/` and `src/mcp.ts`: v1 adapters import the v1 SDK at runtime. MCP shares descriptions but declares input schemas separately. Simply making the peer optional does not make these imports optional.
+- `src/index.ts`, `src/tools/` and `src/mcp.ts`: the shipped v1 and v2 adapters share host-neutral factories without importing a host SDK. MCP injects its own roster resolver into those factories.
 - `src/config.ts`, `src/roster-edit.ts`, `src/tools/shared.ts`: manifest parsing and writes, selection, and the pre-load spawn decision are separate boundaries. Do not add a generation field that old parsers can ignore and then treat as v1.
 - `src/core.ts`: v1 response normalization, message correlation, question handling and per-directory routing are established behavior. `findSessionDirectory` checks roster membership, not service provenance.
 - The plugin conversion is recorded as completed in `docs/plans/2026-07-02-001-feat-space-bus-plugin-conversion-plan.md`; it did not verify two real loaders. `docs/solutions/integration-issues/opencode-plugin-reserved-subpath-loader-resolution-2026-07-11.md` explains why source-path dogfooding missed an npm loader regression.
@@ -57,61 +57,131 @@ Space Bus-owned v2 service creation, persistence, supervision and stop belong to
 {
   "schema_version": 2,
   "verdict": "extend",
-  "scope": "fro-bot/space-bus single-package repository: src, package.json, loader and multi-roster planning records; bounded survey, not an exhaustive dependency audit",
+  "scope": "fro-bot/space-bus single package at origin/main 121e82f (v0.17.0): src/, package.json, scripts/, test/ for roster target selection, registry editing, lifecycle gates and attach. Not an upstream-host or dependency audit.",
   "freshness": {
-    "vcs_reference": "118385f168cef0a2e8a9169a5683da329a8c469b",
-    "scope_baseline": "tree c51bd6d9bbd20dfaa2f5b67d154eac8f39a1482d"
+    "vcs_reference": "121e82fad95b112bcc9bd32f3538524e1d3fcbaa",
+    "scope_baseline": "tree af4072b836549002e8e3bf3dd81f6f86c3e97626"
   },
   "budget": {
-    "max_search_passes": 4,
-    "max_candidate_inspections": 12,
+    "max_search_passes": 10,
+    "max_candidate_inspections": 28,
     "exhausted": false
   },
   "candidates": [
     {
       "path_or_symbol": "package.json",
-      "description": "Reserved plugin entry, distinct lifecycle exports and peer range",
-      "disposition": "extend"
-    },
-    {
-      "path_or_symbol": "src/index.ts",
-      "description": "Controller adapter and six-tool registration",
-      "disposition": "extend"
-    },
-    {
-      "path_or_symbol": "src/config.ts",
-      "description": "Manifest and per-roster context loading",
-      "disposition": "extend"
-    },
-    {
-      "path_or_symbol": "src/mcp.ts",
-      "description": "MCP selection and session-local roster precedence",
-      "disposition": "extend"
-    },
-    {
-      "path_or_symbol": "src/contract.ts",
-      "description": "Browser-safe target and discovery validation",
-      "disposition": "extend"
-    },
-    {
-      "path_or_symbol": "validateContext",
-      "description": "Per-call validation on a copy before request I/O",
+      "description": "0.17.0 exports: reserved ./server maps to dist/index.js, ./managed-server, ./attach, ./registry; optional peer @opencode-ai/plugin >=1.17.13 <2. No change needed for the first U3 slice.",
       "disposition": "reuse"
     },
     {
-      "path_or_symbol": "findSessionDirectory",
-      "description": "v1 session ownership and project lookup",
-      "disposition": "extend"
-    },
-    {
-      "path_or_symbol": "src/discovery.ts",
-      "description": "v1 managed discovery; retain as separate from externally owned registration",
+      "path_or_symbol": "src/index.ts, src/plugin-v1.ts, src/plugin-v2.ts",
+      "description": "Landed U2 code: default object {id, server, setup}, host-free v1 and v2 adapters over makeBusTools. Controller generation is already independent of any roster.",
       "disposition": "reuse"
     },
     {
-      "path_or_symbol": "src/server.ts",
-      "description": "Managed lifecycle must exclude shared targets",
+      "path_or_symbol": "src/tools/shared.ts ensureAndLoadContext, ContextResolver",
+      "description": "Single per-call roster choke point for five tools. The name branch resolves once; the directory branch calls resolveRosterPath, isManagedRoster and loadContext, each re-resolving the path.",
       "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/mcp.ts mcpLoadContext, resolveByName, activeRoster",
+      "description": "MCP precedence: roster param, session active, SPACE_BUS_CONFIG, registry default. Spawn opt-in SPACE_BUS_MCP_SPAWN calls isManagedRoster* then ensureServer; the ambient branch re-resolves the path three times.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/config.ts manifestSchema, serverConfigSchema, getRosterAtPath, loadContextAtPath, isManagedRosterAtPath",
+      "description": "z.object manifest: baseUrl XOR managed. Unknown keys are stripped silently; a roster with both a new key and managed parses as v1 managed. Only unknown-keys-alone fails closed.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/contract.ts rosterSchema, busContextSchema, parseManagedOrigin, discoveryFileSchema",
+      "description": "BusContext carries only server.baseUrl (v1 shape), zod-only and browser-safe. Natural home for a pure roster-kind classifier shared with attach.ts.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/roster-edit.ts validateManifest, editManifest, editServer, createRoster",
+      "description": "Every edit re-parses through manifestSchema and writes the parsed copy, so unknown fields are dropped on write. editServer replaces the server block wholesale and only checks for a live v1 daemon.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/registry.ts openAndValidateRosterFile, registerRoster, unregisterRoster, resolveRosterByName",
+      "description": "Offline per-user name-to-path registry. registerRoster validates through manifestSchema, so a v2 roster cannot register today. unregister never touches the roster file. Name resolves case-insensitively and revalidates the file.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/tools/bus_registry.ts ACTION_SCHEMA, runCreate, makeBusRegistry",
+      "description": "Agent-callable create accepts a server block (baseUrl XOR managed); there is no edit-server or repoint action. strictInput refuses unknown fields. Project edits go through roster-edit.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/server.ts ensureServer, serverStatus, stopServer, attachServer, superviseServer",
+      "description": "ensureServer reads and may reap v1 discovery before it reads the manifest; serverStatus reaps a dead record before the manifest read; stopServer signals the recorded pid without reading the manifest.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/discovery.ts inspectLive, readDiscoveryRecord, removeDiscoveryIfMatches",
+      "description": "v1 managed discovery keyed by roster-path hash; inspectLive reaps a dead owner's record. Stays v1-only behind the gate.",
+      "disposition": "reuse"
+    },
+    {
+      "path_or_symbol": "src/service.ts resolveIdentity, realpathLoose, install/uninstall/status/stop/start",
+      "description": "Five launchd verbs keyed on roster path alone, never reading the manifest. Deleted-roster aliases resolve to the canonical label; both plists present is refused as ambiguous. Pinned by the dangling-alias tests.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/launchd.ts renderPlist, KeepAlive SuccessfulExit=false",
+      "description": "The plist runs space-bus serve against the roster and restarts on abnormal exit. A refusing serve against a v2 roster would be relaunched repeatedly unless uninstall stays available.",
+      "disposition": "reuse"
+    },
+    {
+      "path_or_symbol": "src/cli.ts runServe, runStatus, runStop, runService",
+      "description": "Resolves the roster path then calls ensureServer, serverStatus, stopServer or the service verbs; no manifest classification of its own.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/attach.ts resolveManagedServer, resolveRosterPath, discoveryPathFor",
+      "description": "Browser-safe /attach path: realpaths the roster, then reads only the hash-keyed v1 discovery file. It never reads the roster, so it cannot tell a v2 roster from a v1 managed one and would use a stale v1 discovery file.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/core.ts validateContext, findSessionDirectory",
+      "description": "Per-call context gate and roster-membership session lookup (v1). Session provenance belongs to U5; the first U3 slice does not touch core.",
+      "disposition": "reuse"
+    },
+    {
+      "path_or_symbol": "src/config.test.ts, roster-edit.test.ts, registry.test.ts, tools/bus_registry.test.ts, registry-strict-input.test.ts",
+      "description": "Existing parse, edit, registry and strict-input suites. No test pins unknown-key stripping or the both-keys-parse-as-v1 case; new characterization goes here.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/tools/shared.test.ts, mcp-ambient-fallback.test.ts, mcp-session.test.ts, mcp-parity.test.ts, managed-wiring.test.ts",
+      "description": "Selection tests: name resolved once, registry-default fallback, session-active roster, plugin and MCP parity, spawn policy for managed rosters.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/server.test.ts, cli.test.ts, service.test.ts, discovery.test.ts",
+      "description": "Lifecycle suites with injected deps. service.test.ts pins deleted, aliased and ambiguous roster uninstall; new tests must assert no-side-effect refusal on v2 rosters.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "src/attach.test.ts, src/browser-safety.test.ts",
+      "description": "attach.test.ts default fake readTextFile returns discovery JSON for every path, so a roster read will see discovery content. browser-safety bundles attach.ts with Node builtins forbidden and marker strings for Node-only modules.",
+      "disposition": "extend"
+    },
+    {
+      "path_or_symbol": "scripts/verify-controller-delegation.ts, scripts/verify-host-matrix.ts, test/fixtures/dual-host/",
+      "description": "U1/U2 evidence harnesses. External and managed v1-target delegation passed on macOS arm64 using the approved offline guest boundary. No v2 target connection is claimed.",
+      "disposition": "reuse"
+    }
+  ],
+  "excluded_scopes": [
+    {
+      "scope": "anomalyco/opencode v2.3.2 service-probe and client sources",
+      "reason": "Upstream registration and discovery belong to U4/U6; U3 only classifies the roster and refuses before any host I/O."
+    },
+    {
+      "scope": "docs/brainstorms and .context evidence directories",
+      "reason": "Requirements and ignored run evidence are not authority for what code exists; code, tests and manifests were inspected instead."
     }
   ]
 }
@@ -158,17 +228,11 @@ flowchart TB
 
   **U1 exit:** characterize the current v1 artifact and a minimal candidate dual-entry fixture separately. An expected failure of the unmodified v1 package on v2 is baseline evidence, not a blocker. Six working tools in the dual artifact is a U2/U7 pass condition. In parallel, run an early, unprivileged listener-identity feasibility check on **both macOS and Linux** using disposable services. Qualifying evidence must associate the designated loopback listener with the registered process; missing tools, ambiguity, timeout, and a stale PID/port must not pass. If either platform cannot support it, stop the shared-v2 lane and bring the evidence to the operator. The controller-to-v1 lane can proceed. Do not weaken the check or drop a platform silently.
 
-- [ ] **U2. Load both controllers and delegate to v1** (depends on U1 loader characterization; R1–R3, R6; AE1)
+- [x] **U2. Load both controllers and delegate to v1** (depends on U1 loader characterization; R1–R3, R6; AE1)
 
   **Files:** `src/index.ts`, `src/tools/`, new `src/plugin-v2.ts`, `src/mcp.ts`, `package.json`, `build.ts`, `.github/workflows/ci.yaml`, `src/index.test.ts`, `src/mcp-parity.test.ts`, new `src/plugin-v2.test.ts`. Separate host-neutral argument specs/handlers from native registration and result wrapping. Do not rely on v1's nested Zod runtime being available to a v2-only installation. Keep v1 per-call directory precedence; use the v2 invocation's owning location, not process cwd or the target project's location. Keep `bus_registry use` MCP-specific. Update the function-only CI smoke assertion to verify both contracts and preserve the lifecycle-subpath negative control. Verify packed artifact → real v2 controller → existing v1 managed and external rosters; explicit selection overrides ambient. Compare all six descriptions, required/optional fields, validation, outputs and errors on plugin/MCP. CI and peer-dependency edits require approval before implementation.
 
-  **Remaining U2 acceptance: disposable guest checklist.** External delegation passed on macOS arm64. Managed delegation is unverified: native `ps` failed inside the host sandbox even though the unsandboxed control succeeded. A VM is not itself a fix. Do not mark U2 complete from a preflight or external-only run.
-  1. **Agree on the guest before provisioning.** The operator supplies a dedicated macOS arm64 guest, a non-root test account, console entry instructions, and a known-clean snapshot with an exact reset procedure. No shared host directories, forwarded agents or daemon sockets, real provider credentials, or routes to the daily-driver service. The current runner does not support Intel macOS or Linux guests. A Linux runner needs separate platform pins and isolation work.
-  2. **Transfer inputs without mounting the host checkout.** Copy the reviewed base commit and intended working-tree changes into a private guest Git checkout. Exclude ignored evidence, scratch files, dependencies, configuration from the operator's home, and credentials. Verify a file manifest and SHA-256 digests after transfer. Provide Bun 1.4.5, Node, npm, Git, tar, native `ps`, and `sandbox-exec`. Record guest OS and tool versions. The current harness builds and packs from the checkout, not from an independently supplied tarball.
-  3. **Separate setup connectivity from host execution.** The current runner needs external connectivity for unsandboxed positive controls and registry installs with fresh caches. Host execution uses the strict sandbox and a loopback model fixture. Do not assume a preseeded offline guest works unchanged. If guest policy forbids setup connectivity, stop and plan an offline setup path separately.
-  4. **Run preflight before starting any host.** From the guest checkout, run `bun run scripts/verify-controller-delegation.ts --preflight-only --run-id guest-preflight-001`. Use a fresh ID on every attempt. Inspect `preflight.json`: native `ps -p <pid> -o lstart=,comm=` must return usable process identity inside the same sandbox as the controller. Verify the unsandboxed control and isolation checks independently. If only the sandboxed query fails, report **blocked**. If the control fails too, report **inconclusive**. In either case stop before spawn. Do not add a bridge, shim, or unsandboxed host fallback.
-  5. **Exercise both ownership modes on the same artifact.** Only after preflight passes, run `bun run scripts/verify-controller-delegation.ts --mode both --run-id guest-managed-001`. Record the packed tarball and installed entry digests, controller **v2.3.2**, target **v1.17.13**, and verified platform package integrities. Compare the entry digest to the reviewed build; explain any mismatch before accepting the run. The ambient roster points to an external target. Explicit `managed-b` must dispatch to `omega` on the plugin-spawned target, wait for completion, and retrieve its unique reply. Confirm the session directory and exactly one matching target-model request on the selected target, none on the ambient target. Refused calls must deliver no prompts in the observed cells. A failed read is not evidence of absence.
-  6. **Export evidence, then reset.** Require exit 0, a persisted `summary.json`, both modes `PASS`, and zero failed or unobserved checks. Exit 1 is invalid or incomplete evidence, 2 is a product failure, and 3 is blocked, not a pass. Verify fixture-owned processes stopped, ports closed, and no stray targets remain. Export only scrubbed summary, manifest, preflight, and necessary routing evidence from `.context/u2-delegation/<run-id>/`; exclude passwords, discovery records, raw prompts, and home paths. Revert the disposable guest to its agreed snapshot after evidence collection. Record who reset it and how the clean state was confirmed. Do not signal an ambiguous PID or clean up the operator's runtime.
+  **U2 acceptance completed.** The original Seatbelt preflight remained blocked on native `ps`. Using the separately approved offline Tart guest boundary, a real v2.3.2 controller delegated to both an external and a plugin-managed v1.17.13 target. The final run passed 19 external, 17 managed and 35 harness checks, with zero unobserved checks and independent teardown verified. The release candidate matched the tested tarball byte-for-byte when packed identically. The published 0.17.0 archive differed in compression but matched all 40 extracted entries in content and mode. See [#321](https://github.com/fro-bot/space-bus/pull/321) and [release #307](https://github.com/fro-bot/space-bus/pull/307).
 
   **Evidence limit:** A managed pass establishes routing and result retrieval. The runner checks the final discovery record but does not compare process identity at dispatch, wait and result. Do not report uninterrupted process reuse from this run.
 

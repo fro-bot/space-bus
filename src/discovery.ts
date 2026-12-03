@@ -12,6 +12,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  existsSync,
   constants as fsConstants,
   mkdirSync,
   openSync,
@@ -181,6 +182,39 @@ export function removeDiscoveryIfMatches(
     // failure, e.g. EACCES, must not turn a not-running result into a
     // throw.)
   }
+}
+
+/**
+ * Generation-exact compare-and-delete for a caller that acted on ONE specific
+ * discovery record (e.g. `stopServer`). Unlinks only if the record on disk is
+ * still that exact generation: same pid, identity, credential, port and
+ * baseUrl. Returns:
+ *  - `removed`: it matched and was unlinked;
+ *  - `absent`: there is no record any more (nothing to clean);
+ *  - `replaced`: a different or unreadable record is there — left untouched.
+ * Not atomic (read, compare, then unlink): a successor that lands in that gap is
+ * still lost. That window is the same one `removeDiscoveryIfMatches` documents.
+ */
+export function removeDiscoveryIfExact(
+  rosterPath: string,
+  expected: DiscoveryFile,
+): "removed" | "absent" | "replaced" {
+  const current = readDiscovery(rosterPath);
+  if (current === null) {
+    // Unparsable-but-present is someone's in-flight or foreign write: keep it.
+    return existsSync(discoveryFilePath(rosterPath)) ? "replaced" : "absent";
+  }
+  if (
+    current.pid !== expected.pid ||
+    current.identity !== expected.identity ||
+    current.password !== expected.password ||
+    current.port !== expected.port ||
+    current.baseUrl !== expected.baseUrl
+  ) {
+    return "replaced";
+  }
+  removeDiscovery(rosterPath);
+  return "removed";
 }
 
 // --- Live endpoint attach (pure read-path, used by config.ts and server.ts) --
@@ -394,6 +428,112 @@ function isOlderThan(path: string, ageMs: number): boolean {
   } catch {
     return false;
   }
+}
+
+/** What a `kill(target, 0)` probe established. Only ESRCH is `absent`; EPERM
+ * means the target EXISTS (we just may not signal it); anything else is
+ * `unknown`. Unlike `isAlive`, nothing but ESRCH is ever read as "gone". */
+export type Presence = "present" | "absent" | "unknown";
+
+function presenceOf(target: number): Presence {
+  try {
+    process.kill(target, 0);
+    return "present";
+  } catch (err) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? (err as { code?: unknown }).code
+        : undefined;
+    if (code === "ESRCH") return "absent";
+    return code === "EPERM" ? "present" : "unknown";
+  }
+}
+
+/** Probes a single pid. pid <= 1 is never probed (`unknown`). */
+export function probePid(pid: number): Presence {
+  return pid <= 1 ? "unknown" : presenceOf(pid);
+}
+
+/** Probes the process GROUP led by `pid`. pid <= 1 is never probed (`kill(-1,
+ * 0)` would address every process the caller can signal). */
+export function probeGroup(pid: number): Presence {
+  return pid <= 1 ? "unknown" : presenceOf(-pid);
+}
+
+/**
+ * Whether a recorded owner may still be running, erring toward "yes":
+ *  - `dead`: the pid is ESRCH, or it is present with a readable identity that
+ *    DIFFERS from the recorded non-empty one (the pid was recycled);
+ *  - `live`: present and the identity matches;
+ *  - `unknown`: present or unprobeable, but the identity can be neither
+ *    confirmed nor refuted (nothing was recorded, or it cannot be read now).
+ */
+export function ownerState(
+  pid: number,
+  recordedIdentity: string,
+  probes: Pick<ProcessProbes, "probePid" | "identityOf"> = realProbes,
+): "live" | "dead" | "unknown" {
+  const presence = probes.probePid(pid);
+  if (presence === "absent") return "dead";
+  if (presence === "unknown" || recordedIdentity === "") return "unknown";
+  const current = probes.identityOf(pid);
+  if (current === null) return "unknown";
+  return current === recordedIdentity ? "live" : "dead";
+}
+
+/** Process observations, injectable so tests need no real target. */
+export interface ProcessProbes {
+  probePid: (pid: number) => Presence;
+  probeGroup: (pid: number) => Presence;
+  identityOf: (pid: number) => string | null;
+}
+
+const realProbes: ProcessProbes = {
+  probePid,
+  probeGroup,
+  identityOf: captureIdentity,
+};
+
+/**
+ * Whether a spawn is (or may be) in progress for this roster, judged only from
+ * the existing lock and provisional-record invariants — read-only, never
+ * reclaims or removes anything. Conservative: an owner whose identity cannot be
+ * verified (but whose pid is alive) counts as in progress, never as stale.
+ *  - the lock names a live (or identity-unverifiable but alive) owner;
+ *  - the lock file exists but is unparsable and younger than the corrupt-lock
+ *    grace (a live winner may be mid-write — `acquireLock` waits it out too);
+ *  - a provisional record's pid is live or unverifiable (a child that was
+ *    spawned but never published, with or without a live parent).
+ * Not a lock: a manually rewritten or deleted file is invisible here.
+ */
+export function startupInProgress(
+  rosterPath: string,
+  probes: ProcessProbes = realProbes,
+): { holderPid?: number; childPid?: number; orphanGroupPid?: number } | null {
+  const target = lockFilePath(rosterPath);
+  const lock = readLockFile(target);
+  if (lock) {
+    if (ownerState(lock.pid, lock.startTime, probes) !== "dead") {
+      return { holderPid: lock.pid };
+    }
+  } else if (
+    existsSync(target) &&
+    !isOlderThan(target, CORRUPT_LOCK_GRACE_MS)
+  ) {
+    return {};
+  }
+  const provisional = readProvisional(rosterPath);
+  if (!provisional) return null;
+  if (ownerState(provisional.pid, provisional.identity, probes) !== "dead") {
+    return { childPid: provisional.pid };
+  }
+  // The recorded leader is positively gone (or recycled), but a retained
+  // recovery record's process GROUP may outlive it. Only an ESRCH group probe
+  // clears it; present or unprobeable is reported, never signalled.
+  if (probes.probeGroup(provisional.pid) !== "absent") {
+    return { orphanGroupPid: provisional.pid };
+  }
+  return null;
 }
 
 /**

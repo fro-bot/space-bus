@@ -1,13 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import {
-  isManagedRoster,
-  isManagedRosterAtPath,
-  loadContext,
-  loadContextForRosterPath,
-  resolveRosterPath,
-} from "./config";
+import { loadContextForRosterPath, resolveRosterPath } from "./config";
 import { readRegistry, resolveRosterByName } from "./registry";
 import { ensureServer } from "./server";
 import { makeBusContextTools } from "./tools";
@@ -17,7 +11,7 @@ import {
   type BusRegistryArgs,
   runBusRegistryAction,
 } from "./tools/bus_registry";
-import type { ResolvedContext } from "./tools/shared";
+import { type ResolvedContext, selectRosterTarget } from "./tools/shared";
 
 // Ephemeral, connector-session-scoped active-roster default (R10): one
 // stdio process = one connector connection, so a single module-level
@@ -59,6 +53,13 @@ const ROSTER_PARAM_SCHEMA = z
  *   4. registry default (`bus_registry set-default`) — only consulted
  *      when SPACE_BUS_CONFIG is unset (Fix 8 / R10)
  *   5. error listing the available options
+ *
+ * Exactly one target is selected per call, and its path is resolved once.
+ * Once a target is selected — by 1–3 or by the registry default in 4 — a v2
+ * shared designation, an invalid/mixed one, or any read/validation/lifecycle
+ * failure is TERMINAL: no fallback to another roster, no ensure/discovery/
+ * credential access (SPACE_BUS_MCP_SPAWN cannot bypass it). Only "nothing
+ * selected" (SPACE_BUS_CONFIG unset) falls through to the registry default.
  */
 async function resolveByName(
   name: string,
@@ -71,7 +72,8 @@ async function resolveByName(
   const resolved = resolveRosterByName(name);
   if (!resolved.ok) throw new Error(resolved.error);
   const rosterPath = resolved.path;
-  if (process.env["SPACE_BUS_MCP_SPAWN"] && isManagedRosterAtPath(rosterPath)) {
+  const target = selectRosterTarget(rosterPath, "mcp");
+  if (process.env["SPACE_BUS_MCP_SPAWN"] && target.managed) {
     await ensure(rosterPath);
   }
   const context = loadContextForRosterPath(rosterPath);
@@ -89,17 +91,24 @@ async function mcpLoadContext(
   // No explicit roster and no session-active roster: try ambient
   // SPACE_BUS_CONFIG resolution first.
   let ambientError: Error | undefined;
+  let rosterPath: string | undefined;
   try {
-    const rosterPath = resolveRosterPath();
-    if (process.env["SPACE_BUS_MCP_SPAWN"] && isManagedRoster()) {
-      await ensure(rosterPath);
-    }
-    return { context: loadContext(), rosterPath };
+    rosterPath = resolveRosterPath();
   } catch (e) {
+    // A SET but unusable SPACE_BUS_CONFIG is a selected, failed target —
+    // terminal, never a reason to try the registry default.
+    if (process.env["SPACE_BUS_CONFIG"]) throw e;
     ambientError = e as Error;
   }
-  // SPACE_BUS_CONFIG is unset (or ambient resolution otherwise failed) —
-  // fall back to the registry default (Fix 8 / R10), resolved as if it
+  if (rosterPath !== undefined) {
+    const target = selectRosterTarget(rosterPath, "mcp");
+    if (process.env["SPACE_BUS_MCP_SPAWN"] && target.managed) {
+      await ensure(rosterPath);
+    }
+    return { context: loadContextForRosterPath(rosterPath), rosterPath };
+  }
+  // SPACE_BUS_CONFIG is unset — nothing was selected, so fall back to the
+  // registry default (Fix 8 / R10), resolved as if it
   // were the session-active name (same path-based load, same header echo
   // with the canonical name).
   const read = readRegistry();

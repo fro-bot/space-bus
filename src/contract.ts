@@ -319,6 +319,173 @@ export function managedProbeUrl(validatedBaseUrl: string): string {
   return `${origin}/session?limit=1`;
 }
 
+// --- v2 shared-service designation (roster `server.shared`) ------------------
+//
+// A roster whose `server` block carries `shared: { registrationPath }` names
+// an operator-run shared service by the location of its registration file —
+// never by URL, port or secret. It is mutually exclusive with the v1
+// designators (`baseUrl` = externally managed, `managed` = plugin-spawned).
+// The v1 package strips unknown `server` keys, so a MIXED block would be
+// silently read as v1 there; every reader in this package therefore asks
+// `classifyServerBlock` about the RAW block (before any zod strip) and treats
+// anything that mentions `shared` but is not exactly a valid designation as
+// invalid — never as v1.
+//
+// Pure and zod-only (browser-safe): shared by the Node-only config/roster-edit
+// lane and by the lifecycle/attach lanes. This slice only classifies and
+// validates SHAPE; resolving the registration file is a later, Node-only lane.
+
+/** Which kind of server a roster designates. */
+export type RosterTargetKind = "external" | "managed" | "shared";
+
+export type ServerBlockClassification =
+  | { ok: true; kind: "external" | "managed" }
+  | { ok: true; kind: "shared"; registrationPath: string }
+  | { ok: false; error: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** An OWN key holding a defined value (JSON has no `undefined`, so an
+ * explicit `undefined` is treated as absent, matching zod's `.optional()`). */
+function hasOwnValue(record: Record<string, unknown>, key: string): boolean {
+  return Object.hasOwn(record, key) && record[key] !== undefined;
+}
+
+/**
+ * Whether a raw `server` value mentions the v2 `shared` designator at all
+ * (valid or not). Callers use it to route a block to the v2 path BEFORE any
+ * v1 parse, so malformed v2 is never handed to the lenient v1 schema.
+ */
+export function hasSharedDesignation(server: unknown): boolean {
+  return isRecord(server) && hasOwnValue(server, "shared");
+}
+
+/**
+ * Why a `registrationPath` is not an acceptable designation, or null. Must be
+ * an absolute LOCAL file path in canonical form: POSIX `/…` or a Windows drive
+ * path; not a URL, `~`-relative, UNC/`//` network path, nor containing control
+ * characters, empty, `.`/`..` segments or a trailing separator. Messages never
+ * echo the path. Whether the file exists and is trustworthy is a Node-lane
+ * (service-registration) concern, not decided here.
+ */
+export function sharedRegistrationPathIssue(path: string): string | null {
+  if (path.length === 0) return "must not be empty";
+  for (const char of path) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) {
+      return "must not contain control characters";
+    }
+  }
+  if (path.includes("://")) return "must be a local file path, not a URL";
+  if (path.startsWith("//")) return "must not be a network (//) path";
+  const posix = path.startsWith("/");
+  const drive = /^[A-Za-z]:[\\/]/.test(path);
+  if (!posix && !drive) return "must be an absolute local path";
+  const segments = (posix ? path.slice(1) : path.slice(3)).split(/[\\/]/);
+  if (segments.some((segment) => segment === "")) {
+    return "must be canonical: no empty segments or trailing separator";
+  }
+  if (segments.some((segment) => segment === "." || segment === "..")) {
+    return "must be canonical: no `.` or `..` segments";
+  }
+  return null;
+}
+
+/** `server.shared`: strict — the registration path and nothing else (no URL,
+ * port, credential or unknown field). */
+export const sharedDesignationSchema = z.strictObject({
+  registrationPath: z.string().superRefine((value, ctx) => {
+    const issue = sharedRegistrationPathIssue(value);
+    if (issue !== null) {
+      ctx.addIssue({
+        code: "custom",
+        message: `space-bus: server.shared.registrationPath ${issue}`,
+      });
+    }
+  }),
+});
+export type SharedDesignation = z.infer<typeof sharedDesignationSchema>;
+
+/** A v2 `server` block: `shared` and no sibling keys. */
+export const sharedServerSchema = z.strictObject({
+  shared: sharedDesignationSchema,
+});
+export type SharedServerConfig = z.infer<typeof sharedServerSchema>;
+
+function classifySharedBlock(
+  server: Record<string, unknown>,
+  hasV1Designator: boolean,
+): ServerBlockClassification {
+  if (hasV1Designator) {
+    return {
+      ok: false,
+      error:
+        "space-bus: roster's server block mixes the v2 `shared` designation with `baseUrl`/`managed` — a roster designates exactly one server",
+    };
+  }
+  const parsed = sharedServerSchema.safeParse(server);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where =
+      issue && issue.path.length > 0 ? ` (${issue.path.join(".")})` : "";
+    return {
+      ok: false,
+      error: `space-bus: invalid v2 shared-service designation${where}: ${issue?.message ?? "malformed"}`,
+    };
+  }
+  return {
+    ok: true,
+    kind: "shared",
+    registrationPath: parsed.data.shared.registrationPath,
+  };
+}
+
+/**
+ * Pure discriminator over a RAW roster `server` value.
+ *
+ * - mentions `shared` → v2: valid only as exactly `{ shared: { registrationPath } }`
+ *   (no `baseUrl`/`managed`/other siblings, no extra designation keys); any
+ *   other shape is `ok:false`, NEVER a v1 kind.
+ * - otherwise exactly one of `baseUrl` ("external") or `managed` ("managed");
+ *   both or neither is `ok:false`. v1 keeps its old leniency for unknown
+ *   sibling keys, and v1 field CONTENTS are validated by the v1 schemas, not
+ *   here — this answers "which kind", not "is it fully valid".
+ *
+ * Errors are fixed text plus structural detail (key names/types); they never
+ * echo the path or any value.
+ */
+export function classifyServerBlock(
+  server: unknown,
+): ServerBlockClassification {
+  if (!isRecord(server)) {
+    return {
+      ok: false,
+      error: "space-bus: roster's server block must be an object",
+    };
+  }
+  const external = hasOwnValue(server, "baseUrl");
+  const managed = hasOwnValue(server, "managed");
+  if (hasOwnValue(server, "shared")) {
+    return classifySharedBlock(server, external || managed);
+  }
+  if (external && managed) {
+    return {
+      ok: false,
+      error:
+        "space-bus: roster's server block must specify exactly one of `baseUrl` or `managed`, not both",
+    };
+  }
+  if (external) return { ok: true, kind: "external" };
+  if (managed) return { ok: true, kind: "managed" };
+  return {
+    ok: false,
+    error:
+      "space-bus: roster's server block must specify one of `baseUrl`, `managed` or `shared` — none was present",
+  };
+}
+
 // --- Bus context (injected roster + credentials boundary) ------------------
 //
 // These schemas back core's single validation gate: consumer-supplied
@@ -336,8 +503,17 @@ export const projectSchema = z.looseObject({
 });
 export type ProjectSchema = z.infer<typeof projectSchema>;
 
+// BusContext is v1-only (an attachable baseUrl). `shared: never` makes a v2
+// designation — alone or smuggled next to a baseUrl — a validation failure
+// instead of a silently stripped key.
+export const V1_ONLY_SHARED_MESSAGE =
+  "space-bus: the v2 `shared` designation is not supported by this controller path (v1 baseUrl rosters only)";
+
 export const rosterSchema = z.object({
-  server: z.object({ baseUrl: z.url() }),
+  server: z.object({
+    baseUrl: z.url(),
+    shared: z.never({ error: V1_ONLY_SHARED_MESSAGE }).optional(),
+  }),
   projects: z.array(projectSchema),
 });
 export type RosterSchema = z.infer<typeof rosterSchema>;
