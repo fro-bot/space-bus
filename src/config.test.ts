@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   existsSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -10,10 +11,18 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   getRoster,
+  getRosterAtPath,
   isManagedRoster,
+  isManagedRosterAtPath,
+  isSharedManifest,
   loadContext,
   loadContextForRoster,
+  loadContextForRosterPath,
+  manifestSchema,
+  parseRosterManifest,
+  readRosterAtPath,
   resolveRosterPath,
+  serverConfigSchema,
 } from "./config";
 import {
   discoveryFilePath,
@@ -378,5 +387,226 @@ describe("config", () => {
         rmSync(badDir, { recursive: true, force: true });
       }
     });
+  });
+});
+
+// --- v2 shared-service designation (U3 first slice) -------------------------
+//
+// `server.shared: { registrationPath }` is an operator-authored designation,
+// mutually exclusive with `baseUrl`/`managed`. This controller (v1 BusContext
+// only) must classify it, never accept it as v1, and refuse any v1 operation
+// on it before touching discovery or credentials.
+
+const REG_PATH = "/var/run/opencode/reg.json";
+
+function v2Manifest(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    server: { shared: { registrationPath: REG_PATH } },
+    projects: [{ name: "demo", path: "~/demo-project", description: "demo" }],
+    ...overrides,
+  };
+}
+
+describe("config: v2 shared designation parsing", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "space-bus-config-v2-"));
+    delete process.env["SPACE_BUS_CONFIG"];
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (ORIGINAL_ENV === undefined) delete process.env["SPACE_BUS_CONFIG"];
+    else process.env["SPACE_BUS_CONFIG"] = ORIGINAL_ENV;
+  });
+
+  function writeJson(doc: unknown): string {
+    const path = join(dir, "spacebus.json");
+    writeFileSync(path, JSON.stringify(doc));
+    return path;
+  }
+
+  test("parseRosterManifest accepts a pure v2 manifest and keeps the designation verbatim", () => {
+    const result = parseRosterManifest(v2Manifest());
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.manifest.server).toEqual({
+        shared: { registrationPath: REG_PATH },
+      });
+      expect(isSharedManifest(result.manifest)).toBe(true);
+    }
+  });
+
+  test("parseRosterManifest still accepts v1 external and managed, unchanged", () => {
+    const external = parseRosterManifest({
+      server: { baseUrl: "http://127.0.0.1:4096" },
+      projects: [],
+    });
+    const managed = parseRosterManifest({
+      server: { managed: {} },
+      projects: [],
+    });
+    expect(external.ok && !isSharedManifest(external.manifest)).toBe(true);
+    expect(managed.ok && !isSharedManifest(managed.manifest)).toBe(true);
+  });
+
+  test("v1 parsing keeps its old leniency for unknown keys (they are stripped, as before)", () => {
+    const result = parseRosterManifest({
+      server: { baseUrl: "http://127.0.0.1:4096", note: "x" },
+      projects: [{ name: "a", path: "/a", description: "d", extra: 1 }],
+      topLevel: true,
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.manifest.server).toEqual({
+        baseUrl: "http://127.0.0.1:4096",
+      });
+      expect(result.manifest.projects).toEqual([
+        { name: "a", path: "/a", description: "d" },
+      ]);
+    }
+  });
+
+  test("mixed or malformed v2 is rejected, never accepted as v1", () => {
+    for (const server of [
+      {
+        shared: { registrationPath: REG_PATH },
+        baseUrl: "http://127.0.0.1:4096",
+      },
+      { shared: { registrationPath: REG_PATH }, managed: {} },
+      { shared: { registrationPath: REG_PATH }, password: "x" },
+      { shared: {} },
+      { shared: null },
+      { shared: "/a/b.json" },
+      { shared: { registrationPath: "relative.json" } },
+      { shared: { registrationPath: "http://127.0.0.1:4096/reg" } },
+      { shared: { registrationPath: REG_PATH, password: "x" } },
+      { baseUrl: "http://127.0.0.1:4096", shared: undefined, managed: {} },
+    ]) {
+      const result = parseRosterManifest({ server, projects: [] });
+      expect(result.ok).toBe(false);
+    }
+  });
+
+  test("v2 manifests fail closed on unknown top-level and project keys (no silent stripping)", () => {
+    expect(parseRosterManifest(v2Manifest({ extra: 1 })).ok).toBe(false);
+    expect(
+      parseRosterManifest(
+        v2Manifest({
+          projects: [{ name: "a", path: "/a", description: "d", extra: 1 }],
+        }),
+      ).ok,
+    ).toBe(false);
+  });
+
+  test("the v1 manifestSchema/serverConfigSchema never accept a `shared` key, even alongside a valid v1 designator", () => {
+    for (const server of [
+      {
+        baseUrl: "http://127.0.0.1:4096",
+        shared: { registrationPath: REG_PATH },
+      },
+      { managed: {}, shared: { registrationPath: REG_PATH } },
+      { shared: { registrationPath: REG_PATH } },
+      { baseUrl: "http://127.0.0.1:4096", shared: null },
+    ]) {
+      expect(serverConfigSchema.safeParse(server).success).toBe(false);
+      expect(manifestSchema.safeParse({ server, projects: [] }).success).toBe(
+        false,
+      );
+    }
+    // Unchanged v1 behaviour: explicit `undefined` and absence are fine.
+    expect(
+      serverConfigSchema.safeParse({
+        baseUrl: "http://127.0.0.1:4096",
+        shared: undefined,
+      }).success,
+    ).toBe(true);
+  });
+
+  test("readRosterAtPath returns v2; getRosterAtPath (v1 API) refuses it with an actionable error", () => {
+    const path = writeJson(v2Manifest());
+    const read = readRosterAtPath(path);
+    expect(isSharedManifest(read)).toBe(true);
+    expect(() => getRosterAtPath(path)).toThrow(/v2|shared/i);
+    expect(() => getRosterAtPath(path)).not.toThrow(/schema validation/);
+  });
+
+  test("getRosterAtPath on a mixed manifest throws and never returns a v1 manifest", () => {
+    const path = writeJson({
+      server: {
+        baseUrl: "http://127.0.0.1:4096",
+        shared: { registrationPath: REG_PATH },
+      },
+      projects: [],
+    });
+    expect(() => getRosterAtPath(path)).toThrow();
+    expect(() => readRosterAtPath(path)).toThrow();
+  });
+
+  test("v1 error text for a v1 neither/both server block is unchanged", () => {
+    const path = writeJson({ server: {}, projects: [] });
+    expect(() => getRosterAtPath(path)).toThrow(/neither was present/);
+  });
+
+  test("loadContextForRosterPath refuses v2 before any discovery or credential access", () => {
+    const path = writeJson(v2Manifest());
+    // A stale v1 discovery record for this roster path: inspectLive would
+    // reap it (identity mismatch). It must survive untouched for v2.
+    writeDiscovery(path, {
+      port: 4096,
+      pid: process.pid,
+      identity: "not-this-process",
+      password: "stale-password",
+      spawnConfig: {},
+      baseUrl: "http://127.0.0.1:4096",
+      rosterPath: path,
+    });
+    const before = readFileSync(discoveryFilePath(path), "utf8");
+    const prevPassword = process.env["OPENCODE_SERVER_PASSWORD"];
+    process.env["OPENCODE_SERVER_PASSWORD"] = "ambient-secret-DO-NOT-LEAK";
+    try {
+      let message = "";
+      try {
+        loadContextForRosterPath(path);
+      } catch (err) {
+        message = (err as Error).message;
+      }
+      expect(message).not.toBe("");
+      expect(message).not.toContain("ambient-secret-DO-NOT-LEAK");
+      expect(message).not.toContain("stale-password");
+      expect(existsSync(discoveryFilePath(path))).toBe(true);
+      expect(readFileSync(discoveryFilePath(path), "utf8")).toBe(before);
+    } finally {
+      if (prevPassword === undefined)
+        delete process.env["OPENCODE_SERVER_PASSWORD"];
+      else process.env["OPENCODE_SERVER_PASSWORD"] = prevPassword;
+      removeDiscovery(path);
+    }
+  });
+
+  test("control: the same stale record IS reaped for a v1 managed roster (proves the v2 test is meaningful)", () => {
+    const path = writeJson({ server: { managed: {} }, projects: [] });
+    writeDiscovery(path, {
+      port: 4096,
+      pid: process.pid,
+      identity: "not-this-process",
+      password: "stale-password",
+      spawnConfig: {},
+      baseUrl: "http://127.0.0.1:4096",
+      rosterPath: path,
+    });
+    expect(() => loadContextForRosterPath(path)).toThrow(/not running/);
+    expect(existsSync(discoveryFilePath(path))).toBe(false);
+  });
+
+  test("loadContext/isManagedRoster/isManagedRosterAtPath refuse a v2 roster instead of returning v1 answers", () => {
+    const path = writeJson(v2Manifest());
+    process.env["SPACE_BUS_CONFIG"] = path;
+    expect(() => loadContext()).toThrow(/v2|shared/i);
+    expect(() => isManagedRoster()).toThrow(/v2|shared/i);
+    expect(() => isManagedRosterAtPath(path)).toThrow(/v2|shared/i);
   });
 });

@@ -17,10 +17,9 @@
  * regardless of which resolution source named them.
  */
 import {
-  isManagedRoster,
-  isManagedRosterAtPath,
-  loadContext,
+  isSharedManifest,
   loadContextForRosterPath,
+  readRosterAtPath,
   resolveRosterPath,
 } from "../config";
 import type { BusContext } from "../contract";
@@ -51,36 +50,101 @@ export type ContextResolver = (
   rosterName: string | undefined,
 ) => Promise<ResolvedContext>;
 
+/** Which controller is selecting the target: the OpenCode v1 plugin, the
+ * OpenCode v2 plugin, or the stdio MCP facade. Picks the refusal text only. */
+export type ControllerKind = "v1" | "v2" | "mcp";
+
+const CONTROLLER_LABEL = {
+  v2: "OpenCode v2 controller",
+  mcp: "MCP facade",
+} as const;
+
+const REFUSED_BEFORE_IO =
+  "refused before any discovery, credential or lifecycle access";
+
+/**
+ * Refusal for a roster that designates a v2 shared service. The v1 controller
+ * can never serve it (controller-first: use a v2 controller); the v2
+ * controller and the MCP facade could, but target operations (U4 trust, U6
+ * protocol) are not implemented yet — a distinct, honest response. Never
+ * echoes the registration path.
+ */
+function sharedTargetRefusal(
+  controller: ControllerKind,
+  rosterPath: string,
+): Error {
+  if (controller === "v1") {
+    return new Error(
+      `space-bus: roster at ${rosterPath} designates a v2 shared service (server.shared), which the OpenCode v1 controller cannot use — load space-bus from an OpenCode v2 controller or select a v1 roster; ${REFUSED_BEFORE_IO}`,
+    );
+  }
+  return new Error(
+    `space-bus: roster at ${rosterPath} designates a v2 shared service (server.shared); the ${CONTROLLER_LABEL[controller]} does not support shared-service targets yet — select a v1 roster for now; ${REFUSED_BEFORE_IO}`,
+  );
+}
+
+/**
+ * Classifies the ONE roster at an already-resolved path, reading it once.
+ * Throws — never returns a fallback — for a v2 shared target (refused per
+ * `controller`), an invalid or mixed designation, or an unreadable file; each
+ * happens before any ensure/discovery/credential access, so a selected
+ * non-v1 target is terminal. A v1 roster reports whether it is managed
+ * (spawn-eligible).
+ */
+export function selectRosterTarget(
+  rosterPath: string,
+  controller: ControllerKind,
+): { managed: boolean } {
+  const manifest = readRosterAtPath(rosterPath);
+  if (isSharedManifest(manifest)) {
+    throw sharedTargetRefusal(controller, rosterPath);
+  }
+  return { managed: manifest.server.managed !== undefined };
+}
+
 /** Injectable `ensureServer` seam — defaults to the real implementation.
  * Exists so tests can prove the registry name is resolved exactly ONCE
  * per call: a test can rebind the registry mid-call (inside this
  * function) and assert the loaded context still matches the path
- * resolved BEFORE the rebind, not a re-resolution after it. */
+ * resolved BEFORE the rebind, not a re-resolution after it.
+ *
+ * Exactly one roster path is resolved per call (explicit name, else the
+ * env/directory resolution) and every later step — classification, ensure,
+ * context load — uses that same path. */
 export async function ensureAndLoadContext(
   directory?: string,
   rosterName?: string,
   ensure: (rosterPath: string) => Promise<unknown> = ensureServer,
+  controller: ControllerKind = "v1",
 ): Promise<ResolvedContext> {
+  // Resolve the name to a path ONCE — re-resolving would open a TOCTOU
+  // window: the name could be re-registered to a different path between the
+  // ensureServer call and the context load.
+  let rosterPath: string;
+  let canonicalName: string | undefined;
   if (rosterName !== undefined) {
-    // Resolve the name to a path ONCE — every subsequent step (managed
-    // check, ensureServer, context load) uses this same resolved path,
-    // never re-resolving the (mutable) registry name. Re-resolving here
-    // would open a TOCTOU window: the name could be re-registered to a
-    // different path between the ensureServer call and the context load.
     const resolved = resolveRosterByName(rosterName);
     if (!resolved.ok) throw new Error(resolved.error);
-    const rosterPath = resolved.path;
-    if (isManagedRosterAtPath(rosterPath)) {
-      await ensure(rosterPath);
-    }
-    const context = loadContextForRosterPath(rosterPath);
-    return { context, rosterName: resolved.name, rosterPath };
+    rosterPath = resolved.path;
+    canonicalName = resolved.name;
+  } else {
+    rosterPath = resolveRosterPath(directory);
   }
-  const rosterPath = resolveRosterPath(directory);
-  if (isManagedRoster(directory)) {
+  if (selectRosterTarget(rosterPath, controller).managed) {
     await ensure(rosterPath);
   }
-  return { context: loadContext(directory), rosterPath };
+  const context = loadContextForRosterPath(rosterPath);
+  return canonicalName === undefined
+    ? { context, rosterPath }
+    : { context, rosterName: canonicalName, rosterPath };
+}
+
+/** The default context resolver for a plugin controller. */
+export function makeDirectoryResolver(
+  controller: ControllerKind,
+): ContextResolver {
+  return (directory, rosterName) =>
+    ensureAndLoadContext(directory, rosterName, ensureServer, controller);
 }
 
 /**

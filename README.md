@@ -76,10 +76,13 @@ All `bus_*` tools except `bus_registry` accept an optional `roster` param (a reg
 
 ## Managed server
 
-Two roster modes for `server`, mutually exclusive:
+Choose exactly one target per roster:
 
 - `server.baseUrl` — externally-managed, attach-only. Today's default behavior: you start `opencode serve`/`harness serve` yourself; the plugin just connects.
 - `server.managed` — plugin-managed lifecycle. The plugin spawns and supervises the server for you.
+- `server.shared` — designates an independently managed v2 service by its registration file, for example `"shared": { "registrationPath": "/absolute/path/to/registration.json" }`. Set this in the roster file yourself; do not include a URL, port or password. You can register this roster and edit its projects offline. **Task delegation to this target is not yet supported.** Space Bus refuses the operation rather than attaching to an old v1 daemon or choosing another roster.
+
+Before switching a managed v1 roster to shared v2, finish or cancel outstanding work, stop the v1 server, and uninstall its service if installed. Once the roster designates shared v2, Space Bus refuses lifecycle commands, including `stop` and `service uninstall`. To roll back, restore the original v1 roster; downgrading the package does not migrate sessions or safely clean up old services.
 
 ```json
 {

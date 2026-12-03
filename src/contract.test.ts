@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  busContextSchema,
+  classifyServerBlock,
   discoveryManagedOrigin,
+  hasSharedDesignation,
   managedBaseUrlOk,
   parseManagedOrigin,
   pendingQuestionEntrySchema,
@@ -10,6 +13,7 @@ import {
   sessionStateInfoSchema,
   sessionStateSchema,
   sessionStatusMapSchema,
+  sharedRegistrationPathIssue,
   turnMessageSchema,
   vcsStatusEntrySchema,
 } from "./contract";
@@ -297,5 +301,188 @@ describe("parseManagedOrigin (canonical managed origin)", () => {
     }
     expect(discoveryManagedOrigin(null, 4096)).toBeNull();
     expect(discoveryManagedOrigin({ baseUrl: 4096 }, 4096)).toBeNull();
+  });
+});
+
+// --- v2 shared-service designation discriminator ----------------------------
+//
+// `classifyServerBlock` is the pure, browser-safe discriminator the lifecycle,
+// attach and selection lanes share. It sees the RAW `server` value (before any
+// zod strip) so a v2 designation can never be mistaken for, or silently
+// downgraded to, a v1 block.
+
+describe("classifyServerBlock (v1/v2 discriminator)", () => {
+  const SHARED = { shared: { registrationPath: "/var/run/opencode/reg.json" } };
+
+  test("v1 external and v1 managed classify by their single designator", () => {
+    expect(classifyServerBlock({ baseUrl: "http://127.0.0.1:4096" })).toEqual({
+      ok: true,
+      kind: "external",
+    });
+    expect(classifyServerBlock({ managed: {} })).toEqual({
+      ok: true,
+      kind: "managed",
+    });
+  });
+
+  test("v1 blocks keep their old leniency: unknown sibling keys do not reclassify", () => {
+    expect(
+      classifyServerBlock({ baseUrl: "http://127.0.0.1:4096", note: "x" }),
+    ).toEqual({ ok: true, kind: "external" });
+  });
+
+  test("a pure v2 designation classifies as shared and echoes the path verbatim", () => {
+    expect(classifyServerBlock(SHARED)).toEqual({
+      ok: true,
+      kind: "shared",
+      registrationPath: "/var/run/opencode/reg.json",
+    });
+  });
+
+  test("shared + baseUrl or managed is mixed and never classifies as v1", () => {
+    for (const mixed of [
+      { ...SHARED, baseUrl: "http://127.0.0.1:4096" },
+      { ...SHARED, managed: {} },
+      { ...SHARED, baseUrl: "http://127.0.0.1:4096", managed: {} },
+    ]) {
+      const result = classifyServerBlock(mixed);
+      expect(result.ok).toBe(false);
+    }
+  });
+
+  test("v2 blocks carry no other keys (no URL, secret or unknown field)", () => {
+    for (const bad of [
+      { ...SHARED, password: "hunter2" },
+      { ...SHARED, extra: true },
+      { shared: { registrationPath: "/a/b.json", password: "hunter2" } },
+      { shared: { registrationPath: "/a/b.json", baseUrl: "http://x" } },
+      { shared: { registrationPath: "/a/b.json", extra: 1 } },
+    ]) {
+      expect(classifyServerBlock(bad).ok).toBe(false);
+    }
+  });
+
+  test("malformed v2 never falls through to v1", () => {
+    for (const bad of [
+      { shared: {} },
+      { shared: null },
+      { shared: "/a/b.json" },
+      { shared: [] },
+      { shared: true },
+      { shared: { registrationPath: 7 } },
+      { shared: { registrationPath: null } },
+      { shared: { registrationPath: "" } },
+    ]) {
+      const result = classifyServerBlock(bad);
+      expect(result.ok).toBe(false);
+    }
+  });
+
+  test("neither, non-object and non-plain inputs are invalid", () => {
+    for (const bad of [{}, null, undefined, "x", 3, [], [{ shared: {} }]]) {
+      expect(classifyServerBlock(bad).ok).toBe(false);
+    }
+  });
+
+  test("hasSharedDesignation only looks at an own, defined `shared` key", () => {
+    expect(hasSharedDesignation(SHARED)).toBe(true);
+    expect(hasSharedDesignation({ shared: null })).toBe(true);
+    expect(hasSharedDesignation({ shared: {} })).toBe(true);
+    expect(
+      hasSharedDesignation({ baseUrl: "http://127.0.0.1:1", ...SHARED }),
+    ).toBe(true);
+    expect(hasSharedDesignation({ baseUrl: "http://127.0.0.1:1" })).toBe(false);
+    expect(hasSharedDesignation({ shared: undefined })).toBe(false);
+    expect(hasSharedDesignation(null)).toBe(false);
+    expect(hasSharedDesignation("shared")).toBe(false);
+    expect(hasSharedDesignation(Object.create({ shared: {} }))).toBe(false);
+  });
+
+  test("an inherited `shared` key is not a designation", () => {
+    const inherited = Object.create({ shared: { registrationPath: "/a/b" } });
+    inherited.baseUrl = "http://127.0.0.1:4096";
+    expect(classifyServerBlock(inherited)).toEqual({
+      ok: true,
+      kind: "external",
+    });
+  });
+
+  test("errors never echo the registrationPath or secret values", () => {
+    const result = classifyServerBlock({
+      shared: { registrationPath: "/a/b.json", password: "hunter2-SECRET" },
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).not.toContain("hunter2-SECRET");
+    const urlish = classifyServerBlock({
+      shared: { registrationPath: "http://user:SECRET@127.0.0.1:1/x" },
+    });
+    expect(urlish.ok).toBe(false);
+    if (!urlish.ok) expect(urlish.error).not.toContain("SECRET");
+  });
+});
+
+describe("sharedRegistrationPathIssue", () => {
+  test("accepts absolute, canonical, file-shaped local paths", () => {
+    for (const ok of [
+      "/a",
+      "/var/run/opencode/reg.json",
+      "/Users/me/.local/state/opencode/service.json",
+      "C:\\ProgramData\\opencode\\reg.json",
+      "D:/opencode/reg.json",
+    ]) {
+      expect(sharedRegistrationPathIssue(ok)).toBeNull();
+    }
+  });
+
+  test("rejects relative, home-relative, URL, UNC, non-canonical and control-character paths", () => {
+    for (const bad of [
+      "",
+      "reg.json",
+      "./reg.json",
+      "../reg.json",
+      "~/reg.json",
+      "file:///var/run/reg.json",
+      "http://127.0.0.1:4096/reg.json",
+      "https://example.com/reg.json",
+      "//host/share/reg.json",
+      "\\\\host\\share\\reg.json",
+      "/a/../b.json",
+      "/a/./b.json",
+      "/a/b/",
+      "/",
+      "/a\u0000b",
+      "/a\nb",
+      "/a//b.json",
+      "/a/b?x=1://y",
+    ]) {
+      expect(sharedRegistrationPathIssue(bad)).not.toBeNull();
+    }
+  });
+});
+
+describe("BusContext stays v1-only", () => {
+  const base = {
+    roster: {
+      server: { baseUrl: "http://127.0.0.1:4096" },
+      projects: [],
+    },
+  };
+
+  test("a v1 context still parses", () => {
+    expect(busContextSchema.safeParse(base).success).toBe(true);
+  });
+
+  test("a v2 designation, alone or smuggled next to baseUrl, is rejected rather than stripped", () => {
+    const shared = { registrationPath: "/var/run/opencode/reg.json" };
+    for (const server of [
+      { shared },
+      { baseUrl: "http://127.0.0.1:4096", shared },
+      { baseUrl: "http://127.0.0.1:4096", shared: null },
+    ]) {
+      expect(
+        busContextSchema.safeParse({ roster: { server, projects: [] } })
+          .success,
+      ).toBe(false);
+    }
   });
 });

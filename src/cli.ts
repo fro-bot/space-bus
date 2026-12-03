@@ -11,6 +11,7 @@
 import { fileURLToPath } from "node:url";
 
 import { resolveRosterPath } from "./config";
+import { type LifecycleMode, lifecycleRefusal } from "./lifecycle-gate";
 import {
   ensureServer,
   type ServerHandle,
@@ -112,6 +113,22 @@ function resolveRoster(config: string | undefined): string {
   return resolveRosterPath(undefined, config);
 }
 
+/**
+ * U3 lifecycle gate, applied before any injected or real verb runs: a v2
+ * shared / ambiguous / unverifiable roster is refused with exit 1 and no effect.
+ * Returns the exit code to use, or null when the verb may proceed.
+ */
+function refuseLifecycle(
+  rosterPath: string,
+  verb: string,
+  mode: LifecycleMode = "mutate",
+): number | null {
+  const refusal = lifecycleRefusal(rosterPath, verb, mode);
+  if (refusal === null) return null;
+  process.stderr.write(`space-bus: ${refusal}\n`);
+  return 1;
+}
+
 function printJson(json: boolean, data: unknown, plain: string): void {
   if (json) {
     process.stdout.write(`${JSON.stringify(data)}\n`);
@@ -151,6 +168,8 @@ export async function runServe(
       superviseServer(rosterPath, handle, { shouldStop, interrupt }));
 
   const rosterPath = resolveRoster(args.config);
+  const refused = refuseLifecycle(rosterPath, "serve the managed server");
+  if (refused !== null) return refused;
   const handle = await doEnsureServer(rosterPath);
   const data = {
     running: true,
@@ -198,10 +217,20 @@ export async function runServe(
           // Keep signal handlers live during the stop grace window, so a
           // second Ctrl+C during shutdown hits our idempotent handler
           // (stopRequested guard) instead of Node's default hard-kill.
-          void doStopServer(rosterPath).finally(() => {
-            removeSignalHandlers();
-            resolve(0);
-          });
+          void doStopServer(rosterPath)
+            .then(
+              () => 0,
+              (err: unknown) => {
+                process.stderr.write(
+                  `space-bus: stop failed: ${(err as Error).message}\n`,
+                );
+                return 1;
+              },
+            )
+            .then((code) => {
+              removeSignalHandlers();
+              resolve(code);
+            });
           return;
         }
         removeSignalHandlers();
@@ -222,6 +251,8 @@ export async function runServe(
 
 function runStatus(args: ParsedArgs): number {
   const rosterPath = resolveRoster(args.config);
+  const refused = refuseLifecycle(rosterPath, "report status", "read");
+  if (refused !== null) return refused;
   const status = serverStatus(rosterPath);
   const plain = status.running
     ? `space-bus: running (pid ${status.pid}, port ${status.port})${status.configDrift ? " [config drift detected]" : ""}`
@@ -232,6 +263,8 @@ function runStatus(args: ParsedArgs): number {
 
 async function runStop(args: ParsedArgs): Promise<number> {
   const rosterPath = resolveRoster(args.config);
+  const refused = refuseLifecycle(rosterPath, "stop the managed server");
+  if (refused !== null) return refused;
   const result = await stopServer(rosterPath);
   const plain = result.stopped
     ? "space-bus: stopped"
@@ -343,6 +376,12 @@ export async function runService(
   const doStartService = deps.startService ?? startService;
 
   const rosterPath = resolveRoster(args.config);
+  const refused = refuseLifecycle(
+    rosterPath,
+    `${args.subcommand} the service`,
+    args.subcommand === "status" ? "read" : "mutate",
+  );
+  if (refused !== null) return refused;
   const serviceDeps = { cliEntryPath: fileURLToPath(import.meta.url) };
 
   const result = await (() => {

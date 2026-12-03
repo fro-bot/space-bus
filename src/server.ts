@@ -40,6 +40,7 @@ import {
   writeDiscovery,
   writeProvisional,
 } from "./discovery";
+import { assertLifecycleAllowed, gateReadOnly } from "./lifecycle-gate";
 
 const DEFAULT_READINESS_BUDGET_MS = 15_000;
 const DEFAULT_LOCK_WAIT_BUDGET_MS = 15_000;
@@ -267,8 +268,12 @@ function killIdentifiedProcess(
  * guard. Never spawns. Delegates to discovery.ts's pure read-path (also
  * used directly by config.ts's managed loadContext, to avoid a
  * config->server->config cycle since server.ts imports config.ts already).
+ *
+ * Gated like every lifecycle verb: `attachLive` can reap a stale record, so a
+ * v2/ambiguous/unverifiable roster is refused (throws) before discovery is read.
  */
 export function attachServer(rosterPath: string): ServerHandle | null {
+  assertLifecycleAllowed(rosterPath, "attach");
   return attachLive(rosterPath);
 }
 
@@ -669,6 +674,10 @@ export async function ensureServer(
   rosterPath: string,
   options: EnsureServerOptions = {},
 ): Promise<ServerHandle> {
+  // U3 gate: a v2 shared/ambiguous/unverifiable roster is refused before ANY
+  // discovery inspection, lock, spawn or reap (including the first fast path).
+  assertLifecycleAllowed(rosterPath, "ensure the managed server");
+
   // Canonicalize once at the public boundary, before ANY stateDirFor/
   // manifest/spawn use below — mirrors config.ts's resolveRosterPath
   // existsSync?realpathSync pattern, so a library caller passing a
@@ -720,15 +729,22 @@ export async function ensureServer(
  * recorded at spawn time (R5b) — surfaced, not auto-corrected.
  */
 export function serverStatus(rosterPath: string): ServerStatus {
+  // U3 gate (read mode): a proven or ambiguous v2 designation is refused
+  // before discovery is read. A roster whose generation cannot be verified
+  // (unreadable / invalid JSON) may still be REPORTED on, but never reaped.
+  const { mayReap } = gateReadOnly(rosterPath, "report status");
+
   const discovery = readDiscovery(rosterPath);
   if (!discovery) {
     return { running: false };
   }
   if (!verifyIdentity(discovery.pid, discovery.identity)) {
-    removeDiscoveryIfMatches(rosterPath, {
-      pid: discovery.pid,
-      identity: discovery.identity,
-    });
+    if (mayReap) {
+      removeDiscoveryIfMatches(rosterPath, {
+        pid: discovery.pid,
+        identity: discovery.identity,
+      });
+    }
     return { running: false };
   }
 
@@ -767,6 +783,8 @@ export function serverStatus(rosterPath: string): ServerStatus {
 export async function stopServer(
   rosterPath: string,
 ): Promise<{ stopped: boolean }> {
+  assertLifecycleAllowed(rosterPath, "stop the managed server");
+
   const discovery = readDiscovery(rosterPath);
   if (!discovery) return { stopped: false };
 
@@ -1090,6 +1108,8 @@ export async function superviseServer(
   handle: ServerHandle,
   opts: SuperviseServerOptions = {},
 ): Promise<SuperviseOutcome> {
+  assertLifecycleAllowed(rosterPath, "supervise the managed server");
+
   const intervalMs = opts.intervalMs ?? SUPERVISE_INTERVAL_MS;
   const tick = makeSuperviseTick(rosterPath, handle, opts);
   const doSleep = opts.sleep ?? sleep;

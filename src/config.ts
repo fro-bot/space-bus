@@ -6,8 +6,14 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import type { BusContext } from "./contract";
-import { LOOPBACK_HOSTS } from "./contract";
+import type { BusContext, SharedServerConfig } from "./contract";
+import {
+  classifyServerBlock,
+  hasSharedDesignation,
+  LOOPBACK_HOSTS,
+  sharedServerSchema,
+  V1_ONLY_SHARED_MESSAGE,
+} from "./contract";
 import { inspectLive } from "./discovery";
 import { resolveRosterByName } from "./registry";
 
@@ -25,11 +31,18 @@ export type ManagedServerConfig = z.infer<typeof managedServerConfigSchema>;
  * present. Modeled as both-optional plus a superRefine (rather than a
  * z.union of strict variants) so both/neither present yields one clear,
  * actionable message instead of zod's generic union-mismatch error.
+ *
+ * This is the v1 block ONLY. A v2 `shared` key is declared as `never` so it is
+ * a validation failure rather than a key zod silently strips: otherwise a
+ * mixed block (`baseUrl` + `shared`) would parse as plain v1 here. The v2
+ * block is `sharedServerSchema` (contract.ts), reached via
+ * `parseRosterManifest`.
  */
 export const serverConfigSchema = z
   .object({
     baseUrl: z.url().optional(),
     managed: managedServerConfigSchema.optional(),
+    shared: z.never({ error: V1_ONLY_SHARED_MESSAGE }).optional(),
   })
   .superRefine((val, ctx) => {
     const hasBaseUrl = val.baseUrl !== undefined;
@@ -63,6 +76,63 @@ export const manifestSchema = z.object({
 });
 
 export type Manifest = z.infer<typeof manifestSchema>;
+
+/**
+ * v2 manifest: operator-authored `server.shared` designation. Strict at every
+ * level (unknown top-level or project keys are refused, not stripped) so an
+ * edit can never silently drop data from a roster the old parser could not
+ * read anyway.
+ */
+export const sharedManifestSchema = z.strictObject({
+  server: sharedServerSchema,
+  projects: z.array(
+    z.strictObject({
+      name: z.string(),
+      path: z.string(),
+      description: z.string(),
+    }),
+  ),
+});
+
+export type SharedManifest = z.infer<typeof sharedManifestSchema> & {
+  server: SharedServerConfig;
+};
+
+/** Any roster document this package can read: v1 (external/managed) or v2 (shared). */
+export type RosterManifest = Manifest | SharedManifest;
+
+/** True for a v2 shared-designation roster. */
+export function isSharedManifest(
+  manifest: RosterManifest,
+): manifest is SharedManifest {
+  return hasSharedDesignation(manifest.server);
+}
+
+/**
+ * Parses a roster document (already JSON-decoded) as v1 or v2, exactly one.
+ * Anything that mentions `server.shared` takes the strict v2 path and is
+ * never handed to the lenient v1 schema, so malformed or mixed v2 can't be
+ * read as v1. Everything else goes through `manifestSchema` unchanged (same
+ * leniency, same messages). Never throws.
+ */
+export function parseRosterManifest(
+  json: unknown,
+): { ok: true; manifest: RosterManifest } | { ok: false; error: string } {
+  const server =
+    typeof json === "object" && json !== null && !Array.isArray(json)
+      ? (json as { server?: unknown }).server
+      : undefined;
+  if (hasSharedDesignation(server)) {
+    const classified = classifyServerBlock(server);
+    if (!classified.ok) return classified;
+    const parsed = sharedManifestSchema.safeParse(json);
+    if (!parsed.success) return { ok: false, error: parsed.error.message };
+    return { ok: true, manifest: parsed.data };
+  }
+  const parsed = manifestSchema.safeParse(json);
+  if (!parsed.success) return { ok: false, error: parsed.error.message };
+  return { ok: true, manifest: parsed.data };
+}
 
 export function expandHome(path: string): string {
   return path.startsWith("~") ? join(homedir(), path.slice(1)) : path;
@@ -141,7 +211,7 @@ export function resolveRosterPath(
  * same read/parse/validate/localhost-guard pipeline — no parallel
  * resolution path.
  */
-export function getRosterAtPath(manifestPath: string): Manifest {
+export function readRosterAtPath(manifestPath: string): RosterManifest {
   let raw: string;
   try {
     raw = readFileSync(manifestPath, "utf8");
@@ -158,14 +228,15 @@ export function getRosterAtPath(manifestPath: string): Manifest {
       `space-bus: roster at ${manifestPath} is not valid JSON: ${(err as Error).message}`,
     );
   }
-  const parsed = manifestSchema.safeParse(json);
-  if (!parsed.success) {
+  const parsed = parseRosterManifest(json);
+  if (!parsed.ok) {
     throw new Error(
-      `space-bus: roster at ${manifestPath} failed schema validation: ${parsed.error.message}`,
+      `space-bus: roster at ${manifestPath} failed schema validation: ${parsed.error}`,
     );
   }
-  if (parsed.data.server.baseUrl !== undefined) {
-    const url = new URL(parsed.data.server.baseUrl);
+  const manifest = parsed.manifest;
+  if (!isSharedManifest(manifest) && manifest.server.baseUrl !== undefined) {
+    const url = new URL(manifest.server.baseUrl);
     const hostname = url.hostname;
     if (!LOOPBACK_HOSTS.has(hostname)) {
       throw new Error(
@@ -173,7 +244,24 @@ export function getRosterAtPath(manifestPath: string): Manifest {
       );
     }
   }
-  return parsed.data;
+  return manifest;
+}
+
+/**
+ * v1-only roster read: the unchanged public API every v1 operation (context
+ * loading, managed checks) goes through. A v2 shared-designation roster is
+ * refused here — before any discovery, lock, credential or network access
+ * — because this controller's `BusContext` is v1 only. Callers that must
+ * handle v2 use `readRosterAtPath` and branch on `isSharedManifest`.
+ */
+export function getRosterAtPath(manifestPath: string): Manifest {
+  const manifest = readRosterAtPath(manifestPath);
+  if (isSharedManifest(manifest)) {
+    throw new Error(
+      `space-bus: roster at ${manifestPath} designates a v2 shared service (server.shared); this controller supports v1 rosters only for this operation — refusing before any discovery, credential or lifecycle access`,
+    );
+  }
+  return manifest;
 }
 
 /** Reads, validates, and expands the roster for a given workspace directory. No caching — reads per call. */

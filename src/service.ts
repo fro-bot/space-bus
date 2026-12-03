@@ -39,6 +39,7 @@ import {
   verifyPlistSafe,
   writePlistAtomic,
 } from "./launchd";
+import { type LifecycleMode, lifecycleRefusal } from "./lifecycle-gate";
 import {
   serverStatus as defaultServerStatus,
   type ServerStatus,
@@ -154,6 +155,30 @@ function stderrDetail(result: ExecResult): string {
     : result.stdout.trim().length > 0
       ? ` — ${result.stdout.trim()}`
       : "";
+}
+
+// --- Lifecycle gate (U3) ----------------------------------------------------
+
+/**
+ * Refuses a verb against a v2 shared / ambiguous / unverifiable roster BEFORE
+ * identity resolution, locking, plist writes or launchctl. Checked on the path
+ * as given, and again on the canonical path identity resolution settles on, so
+ * an alias cannot route around the gate. A missing (ENOENT) roster stays open,
+ * which keeps a deleted-v1 roster uninstallable.
+ *
+ * When the gate refuses a path that cannot be resolved at all (symlink loop,
+ * ENOTDIR, ...), the verb reports `realpathLoose`'s explicit diagnostic instead
+ * of the generic refusal. That walk only lstat/readlinks; it has no effects.
+ */
+function rosterRefusal(
+  rosterPath: string,
+  verb: string,
+  mode: LifecycleMode = "mutate",
+): { ok: false; error: string } | null {
+  const error = lifecycleRefusal(rosterPath, verb, mode);
+  if (error === null) return null;
+  const walked = isAbsolute(rosterPath) ? realpathLoose(rosterPath) : null;
+  return { ok: false, error: walked && !walked.ok ? walked.error : error };
 }
 
 // --- Platform gate -----------------------------------------------------
@@ -596,12 +621,19 @@ export async function installService(
   rosterPath: string,
   deps: ServiceDeps = {},
 ): Promise<InstallResult> {
+  const refused = rosterRefusal(rosterPath, "install the service");
+  if (refused) return refused;
   const resolved = resolveDeps(deps);
   const gate = platformGate(resolved.platform);
   if (!gate.ok) return { ok: false, error: gate.error };
 
   const identity = resolveIdentity(rosterPath, resolved.launchAgentsDir);
   if (!identity.ok) return { ok: false, error: identity.error };
+  const canonicalRefused =
+    identity.value.rosterPath === rosterPath
+      ? null
+      : rosterRefusal(identity.value.rosterPath, "install the service");
+  if (canonicalRefused) return canonicalRefused;
   return withServiceLock(identity.value.stateDir, () =>
     installLocked(resolved, identity.value),
   );
@@ -738,12 +770,19 @@ export async function uninstallService(
   rosterPath: string,
   deps: ServiceDeps = {},
 ): Promise<UninstallResult> {
+  const refused = rosterRefusal(rosterPath, "uninstall the service");
+  if (refused) return refused;
   const resolved = resolveDeps(deps);
   const gate = platformGate(resolved.platform);
   if (!gate.ok) return { ok: false, error: gate.error };
 
   const identity = resolveIdentity(rosterPath, resolved.launchAgentsDir);
   if (!identity.ok) return { ok: false, error: identity.error };
+  const canonicalRefused =
+    identity.value.rosterPath === rosterPath
+      ? null
+      : rosterRefusal(identity.value.rosterPath, "uninstall the service");
+  if (canonicalRefused) return canonicalRefused;
   return withServiceLock(identity.value.stateDir, () =>
     uninstallLocked(resolved, identity.value),
   );
@@ -817,12 +856,23 @@ export async function serviceStatus(
   rosterPath: string,
   deps: ServiceDeps = {},
 ): Promise<StatusResult> {
+  const refused = rosterRefusal(rosterPath, "report service status", "read");
+  if (refused) return refused;
   const resolved = resolveDeps(deps);
   const gate = platformGate(resolved.platform);
   if (!gate.ok) return { ok: false, error: gate.error };
 
   const identity = resolveIdentity(rosterPath, resolved.launchAgentsDir);
   if (!identity.ok) return { ok: false, error: identity.error };
+  const canonicalRefused =
+    identity.value.rosterPath === rosterPath
+      ? null
+      : rosterRefusal(
+          identity.value.rosterPath,
+          "report service status",
+          "read",
+        );
+  if (canonicalRefused) return canonicalRefused;
   const { label, plistFilePath } = identity.value;
   const installed = existsSync(plistFilePath);
   const job = await probeJob(resolved, label);
@@ -852,12 +902,19 @@ export async function stopService(
   rosterPath: string,
   deps: ServiceDeps = {},
 ): Promise<StopResult> {
+  const refused = rosterRefusal(rosterPath, "stop the service");
+  if (refused) return refused;
   const resolved = resolveDeps(deps);
   const gate = platformGate(resolved.platform);
   if (!gate.ok) return { ok: false, error: gate.error };
 
   const identity = resolveIdentity(rosterPath, resolved.launchAgentsDir);
   if (!identity.ok) return { ok: false, error: identity.error };
+  const canonicalRefused =
+    identity.value.rosterPath === rosterPath
+      ? null
+      : rosterRefusal(identity.value.rosterPath, "stop the service");
+  if (canonicalRefused) return canonicalRefused;
   return withServiceLock(identity.value.stateDir, () =>
     stopLocked(resolved, identity.value),
   );
@@ -891,12 +948,19 @@ export async function startService(
   rosterPath: string,
   deps: ServiceDeps = {},
 ): Promise<StartResult> {
+  const refused = rosterRefusal(rosterPath, "start the service");
+  if (refused) return refused;
   const resolved = resolveDeps(deps);
   const gate = platformGate(resolved.platform);
   if (!gate.ok) return { ok: false, error: gate.error };
 
   const identity = resolveIdentity(rosterPath, resolved.launchAgentsDir);
   if (!identity.ok) return { ok: false, error: identity.error };
+  const canonicalRefused =
+    identity.value.rosterPath === rosterPath
+      ? null
+      : rosterRefusal(identity.value.rosterPath, "start the service");
+  if (canonicalRefused) return canonicalRefused;
   return withServiceLock(identity.value.stateDir, () =>
     startLocked(resolved, identity.value),
   );

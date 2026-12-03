@@ -41,10 +41,12 @@
  *   for this one call site.
  */
 import {
+  classifyServerBlock,
   discoveryFileSchema,
   discoveryManagedOrigin,
   loopbackOk,
   managedProbeUrl,
+  managedSpawnConfigSchema,
 } from "./contract";
 
 type Ok<T> = { ok: true } & T;
@@ -146,6 +148,68 @@ async function resolveRosterPath(
   return { ok: true, rosterPath: canonical };
 }
 
+// --- roster target gate -------------------------------------------------
+
+/**
+ * Reads the selected roster's RAW `server` block and requires it to designate
+ * a plugin-managed (v1) server BEFORE any discovery record is consulted, so a
+ * stale managed record can never be trusted for a roster that now points
+ * elsewhere (external baseUrl, v2 shared, mixed or malformed). Error text is
+ * fixed/structural: no roster values, paths or credentials are echoed.
+ */
+async function requireManagedTarget(
+  rosterPath: string,
+  seams: AttachSeams,
+): Promise<Err | null> {
+  // A throwing/rejecting seam must stay a discriminated failure; the raw
+  // error (which may carry paths or secrets) is deliberately dropped.
+  let text: string | null;
+  try {
+    text = await seams.readTextFile(rosterPath);
+  } catch {
+    text = null;
+  }
+  if (text === null) {
+    return err(
+      "space-bus: could not read the roster file to confirm it designates a managed server",
+    );
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    return err("space-bus: roster file is not valid JSON");
+  }
+  const server =
+    typeof json === "object" && json !== null && !Array.isArray(json)
+      ? (json as { server?: unknown }).server
+      : undefined;
+  const classified = classifyServerBlock(server);
+  if (!classified.ok) return err(classified.error);
+  if (classified.kind === "external") {
+    return err(
+      "space-bus: roster designates an externally managed server (`baseUrl`), so there is no managed space-bus server to attach to",
+    );
+  }
+  if (classified.kind === "shared") {
+    return err(
+      "space-bus: roster designates a v2 shared service (`shared`), which this managed-server attach path does not support",
+    );
+  }
+  // classifyServerBlock only answers "which kind" (key presence). Validate the
+  // `managed` VALUE with the same shape config.ts's serverConfigSchema applies
+  // (managedServerConfigSchema is field-for-field managedSpawnConfigSchema):
+  // `managed: null`, a string, a bad `command`/`port`, etc. must not authorize
+  // reading a discovery record. `{}` is the legitimate default block.
+  const managed = (server as { managed?: unknown }).managed;
+  if (!managedSpawnConfigSchema.safeParse(managed).success) {
+    return err(
+      "space-bus: roster's server block has an invalid `managed` value — expected an object with optional `command` (string array), `cwd` (string) and `port` (non-negative integer)",
+    );
+  }
+  return null;
+}
+
 // --- state dir / discovery path (mirrors discovery.ts's stateDirFor) ------
 
 async function discoveryPathFor(
@@ -168,6 +232,9 @@ export async function resolveManagedServer(
   const rosterResult = await resolveRosterPath(workspaceDir, seams);
   if (!rosterResult.ok) return rosterResult;
   const { rosterPath } = rosterResult;
+
+  const gate = await requireManagedTarget(rosterPath, seams);
+  if (gate !== null) return gate;
 
   const discoveryPath = await discoveryPathFor(rosterPath, seams);
 

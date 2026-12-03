@@ -11,8 +11,17 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { manifestSchema } from "./config";
-import { captureIdentity, removeDiscovery, writeDiscovery } from "./discovery";
+import {
+  isSharedManifest,
+  manifestSchema,
+  parseRosterManifest,
+} from "./config";
+import {
+  captureIdentity,
+  discoveryFilePath,
+  removeDiscovery,
+  writeDiscovery,
+} from "./discovery";
 import { readRegistry } from "./registry";
 import {
   addProject,
@@ -512,5 +521,188 @@ describe("roster-edit: integration (F2 flow)", () => {
         "svc-b",
       ]);
     }
+  });
+});
+
+// --- v2 shared designation (operator-only) ----------------------------------
+
+describe("roster-edit: v2 shared designation", () => {
+  const REG_PATH = "/var/run/opencode/reg.json";
+  const V2_SERVER = { shared: { registrationPath: REG_PATH } };
+
+  function writeV2(path: string, extra: Record<string, unknown> = {}): string {
+    const doc = {
+      server: V2_SERVER,
+      projects: [{ name: "svc-a", path: "~/code/svc-a", description: "A" }],
+      ...extra,
+    };
+    writeFileSync(path, JSON.stringify(doc, null, 2));
+    return readFileSync(path, "utf8");
+  }
+
+  function staleDiscovery(path: string): string {
+    writeDiscovery(path, {
+      port: 4096,
+      pid: process.pid,
+      identity: "not-this-process",
+      password: "stale-password",
+      spawnConfig: {},
+      baseUrl: "http://127.0.0.1:4096",
+      rosterPath: path,
+    });
+    return readFileSync(discoveryFilePath(path), "utf8");
+  }
+
+  test("add/update/remove project on a v2 roster preserve the designation verbatim", () => {
+    const path = rosterPathFor();
+    writeV2(path);
+
+    expect(
+      addProject(path, {
+        name: "svc-b",
+        path: "~/code/svc-b",
+        description: "B",
+      }),
+    ).toEqual({ ok: true });
+    expect(updateProject(path, "svc-a", { description: "A2" })).toEqual({
+      ok: true,
+    });
+    expect(updateProject(path, "svc-b", { name: "svc-c" })).toEqual({
+      ok: true,
+    });
+    expect(removeProject(path, "svc-a")).toEqual({ ok: true });
+
+    const written = JSON.parse(readFileSync(path, "utf8"));
+    expect(written.server).toEqual(V2_SERVER);
+    expect(written.projects).toEqual([
+      { name: "svc-c", path: "~/code/svc-b", description: "B" },
+    ]);
+    const parsed = parseRosterManifest(written);
+    expect(parsed.ok && isSharedManifest(parsed.manifest)).toBe(true);
+  });
+
+  test("project edits on a v2 roster never touch v1 discovery state and preserve the file mode", () => {
+    const path = rosterPathFor();
+    writeV2(path);
+    chmodSync(path, 0o640);
+    const record = staleDiscovery(path);
+    try {
+      expect(
+        addProject(path, { name: "x", path: "~/x", description: "x" }),
+      ).toEqual({ ok: true });
+      expect(readFileSync(discoveryFilePath(path), "utf8")).toBe(record);
+      expect(statSync(path).mode & 0o777).toBe(0o640);
+    } finally {
+      removeDiscovery(path);
+    }
+  });
+
+  test("a rejected project edit leaves a v2 roster byte-identical", () => {
+    const path = rosterPathFor();
+    const before = writeV2(path);
+    expect(removeProject(path, "nope").ok).toBe(false);
+    expect(
+      addProject(path, { name: "svc-a", path: "~/dup", description: "dup" }).ok,
+    ).toBe(false);
+    expect(readFileSync(path, "utf8")).toBe(before);
+  });
+
+  test("editServer refuses a v2 roster before probing discovery; file and discovery untouched", () => {
+    const path = rosterPathFor();
+    const before = writeV2(path);
+    const record = staleDiscovery(path);
+    try {
+      for (const server of [
+        { baseUrl: "http://127.0.0.1:5000" },
+        { managed: {} },
+      ]) {
+        const result = editServer(path, server);
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.error).toMatch(/v2|shared/i);
+      }
+      expect(readFileSync(path, "utf8")).toBe(before);
+      // inspectLive would have reaped this stale record had it run.
+      expect(readFileSync(discoveryFilePath(path), "utf8")).toBe(record);
+    } finally {
+      removeDiscovery(path);
+    }
+  });
+
+  test("editServer cannot convert a v1 roster to v2 or smuggle `shared` in, before any discovery probe", () => {
+    const path = rosterPathFor();
+    expect(createRoster({ name: "to-v2", rosterPath: path })).toEqual({
+      ok: true,
+    });
+    const before = readFileSync(path, "utf8");
+    const record = staleDiscovery(path);
+    try {
+      for (const server of [
+        V2_SERVER,
+        { ...V2_SERVER, baseUrl: "http://127.0.0.1:5000" },
+        { ...V2_SERVER, managed: {} },
+        { baseUrl: "http://127.0.0.1:5000", shared: null },
+      ]) {
+        const result = editServer(path, server as never);
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.error).toMatch(/operator|shared|v2/i);
+      }
+      expect(readFileSync(path, "utf8")).toBe(before);
+      expect(readFileSync(discoveryFilePath(path), "utf8")).toBe(record);
+    } finally {
+      removeDiscovery(path);
+    }
+  });
+
+  test("editServer on a malformed or mixed v2 file is refused before discovery probing", () => {
+    const path = rosterPathFor();
+    const mixed = JSON.stringify({
+      server: { baseUrl: "http://127.0.0.1:4096", ...V2_SERVER },
+      projects: [],
+    });
+    writeFileSync(path, mixed);
+    const record = staleDiscovery(path);
+    try {
+      expect(editServer(path, { baseUrl: "http://127.0.0.1:5000" }).ok).toBe(
+        false,
+      );
+      expect(readFileSync(path, "utf8")).toBe(mixed);
+      expect(readFileSync(discoveryFilePath(path), "utf8")).toBe(record);
+    } finally {
+      removeDiscovery(path);
+    }
+  });
+
+  test("project edits refuse a mixed v2 roster without rewriting it", () => {
+    const path = rosterPathFor();
+    const mixed = JSON.stringify({
+      server: { baseUrl: "http://127.0.0.1:4096", ...V2_SERVER },
+      projects: [{ name: "a", path: "~/a", description: "a" }],
+    });
+    writeFileSync(path, mixed);
+    expect(
+      addProject(path, { name: "b", path: "~/b", description: "b" }).ok,
+    ).toBe(false);
+    expect(updateProject(path, "a", { description: "z" }).ok).toBe(false);
+    expect(removeProject(path, "a").ok).toBe(false);
+    expect(readFileSync(path, "utf8")).toBe(mixed);
+  });
+
+  test("createRoster refuses any server block carrying `shared`: no file, no registration", () => {
+    for (const server of [
+      V2_SERVER,
+      { ...V2_SERVER, baseUrl: "http://127.0.0.1:5000" },
+      { baseUrl: "http://127.0.0.1:5000", shared: {} },
+    ]) {
+      const path = join(scratchDir, `reject-${Math.random()}.json`);
+      const result = createRoster({
+        name: "nope",
+        rosterPath: path,
+        server: server as never,
+      });
+      expect(result.ok).toBe(false);
+      expect(existsSync(path)).toBe(false);
+    }
+    const registry = readRegistry();
+    expect(registry.ok && registry.registry.rosters.length).toBe(0);
   });
 });

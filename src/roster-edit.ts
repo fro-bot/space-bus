@@ -40,8 +40,14 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-import { type Manifest, manifestSchema, type ServerConfig } from "./config";
-import { loopbackOk } from "./contract";
+import {
+  isSharedManifest,
+  type Manifest,
+  parseRosterManifest,
+  type RosterManifest,
+  type ServerConfig,
+} from "./config";
+import { hasSharedDesignation, loopbackOk } from "./contract";
 import { inspectLive } from "./discovery";
 import { readRegistry, registerRoster } from "./registry";
 
@@ -64,6 +70,27 @@ export interface CreateRosterOpts {
 }
 
 // --- Internal helpers --------------------------------------------------
+
+/** v2 shared designations are operator-authored: this module never creates,
+ * repoints or converts one (no agent-callable generation switch). */
+const SHARED_OPERATOR_ONLY_ERROR =
+  "space-bus: the v2 `shared` designation is operator-only — write it into the roster file by hand; it cannot be created, changed or converted through roster edits";
+
+/** Whether the raw file at `rosterPath` mentions `server.shared` (valid or
+ * not). Read-only and tolerant: any read/parse failure is "no" so the normal
+ * path reports it. Lets editServer refuse before probing v1 discovery. */
+function fileMentionsSharedDesignation(rosterPath: string): boolean {
+  try {
+    const json: unknown = JSON.parse(readFileSync(rosterPath, "utf8"));
+    return (
+      typeof json === "object" &&
+      json !== null &&
+      hasSharedDesignation((json as { server?: unknown }).server)
+    );
+  } catch {
+    return false;
+  }
+}
 
 function closeQuietly(fd: number): void {
   try {
@@ -96,15 +123,17 @@ function duplicateProjectName(projects: RosterProjectInput[]): string | null {
  * hardening — see module doc comment). */
 function validateManifest(
   data: unknown,
-): { ok: true; manifest: Manifest } | { ok: false; error: string } {
-  const parsed = manifestSchema.safeParse(data);
-  if (!parsed.success) {
+): { ok: true; manifest: RosterManifest } | { ok: false; error: string } {
+  const parsed = parseRosterManifest(data);
+  if (!parsed.ok) {
     return {
       ok: false,
-      error: `space-bus: roster document failed schema validation: ${parsed.error.message}`,
+      error: `space-bus: roster document failed schema validation: ${parsed.error}`,
     };
   }
-  const baseUrl = parsed.data.server.baseUrl;
+  const baseUrl = isSharedManifest(parsed.manifest)
+    ? undefined
+    : parsed.manifest.server.baseUrl;
   if (baseUrl !== undefined && !loopbackOk(baseUrl)) {
     return {
       ok: false,
@@ -114,20 +143,20 @@ function validateManifest(
         "space-bus: roster's server.baseUrl must point to localhost (the rejected URL is omitted because it may embed credentials) — refusing to send credentials off-machine",
     };
   }
-  const dup = duplicateProjectName(parsed.data.projects);
+  const dup = duplicateProjectName(parsed.manifest.projects);
   if (dup !== null) {
     return {
       ok: false,
       error: `space-bus: roster document has duplicate project name "${dup}"`,
     };
   }
-  return { ok: true, manifest: parsed.data };
+  return { ok: true, manifest: parsed.manifest };
 }
 
 /** Reads and validates the roster file at `rosterPath`. Never throws. */
 function readManifest(
   rosterPath: string,
-): { ok: true; manifest: Manifest } | { ok: false; error: string } {
+): { ok: true; manifest: RosterManifest } | { ok: false; error: string } {
   let raw: string;
   try {
     raw = readFileSync(rosterPath, "utf8");
@@ -159,7 +188,7 @@ function readManifest(
  * produces 0644; EDIT (this function) preserves whatever mode the target
  * already had.
  */
-function writeManifestAtomic(rosterPath: string, data: Manifest): Result {
+function writeManifestAtomic(rosterPath: string, data: RosterManifest): Result {
   const dir = join(rosterPath, "..");
   try {
     mkdirSync(dir, { recursive: true });
@@ -216,7 +245,10 @@ function writeManifestAtomic(rosterPath: string, data: Manifest): Result {
  * targeting the same path race safely: exactly one open succeeds, the
  * other gets EEXIST and reports failure. Mode 0644.
  */
-function writeRosterExclusive(rosterPath: string, data: Manifest): Result {
+function writeRosterExclusive(
+  rosterPath: string,
+  data: RosterManifest,
+): Result {
   const dir = join(rosterPath, "..");
   try {
     mkdirSync(dir, { recursive: true });
@@ -275,7 +307,7 @@ function writeRosterExclusive(rosterPath: string, data: Manifest): Result {
  * both the link and its target are left untouched. */
 function editManifest(
   rosterPath: string,
-  mutate: (current: Manifest) => Manifest | Result,
+  mutate: (current: RosterManifest) => RosterManifest | Result,
 ): Result {
   try {
     if (lstatSync(rosterPath).isSymbolicLink()) {
@@ -322,6 +354,9 @@ function editManifest(
  * `registerRoster` directly is the recovery op).
  */
 export function createRoster(opts: CreateRosterOpts): Result {
+  if (hasSharedDesignation(opts.server)) {
+    return { ok: false, error: SHARED_OPERATOR_ONLY_ERROR };
+  }
   const nameCheck = /^[a-z0-9-]{1,64}$/.test(opts.name);
   if (!nameCheck) {
     return {
@@ -458,6 +493,14 @@ export function updateProject(
  * `editServer` carries this guard.
  */
 export function editServer(rosterPath: string, server: ServerConfig): Result {
+  // v2 refusals come first, before ANY v1 discovery probe (which can reap
+  // records): never write a designation, never edit a roster that has one.
+  if (
+    hasSharedDesignation(server) ||
+    fileMentionsSharedDesignation(rosterPath)
+  ) {
+    return { ok: false, error: SHARED_OPERATOR_ONLY_ERROR };
+  }
   // Any live daemon blocks the edit, including one whose recorded endpoint is
   // refused for attaching (it still exists; editing under it is split-brain).
   if (inspectLive(rosterPath).state !== "none") {
@@ -466,5 +509,9 @@ export function editServer(rosterPath: string, server: ServerConfig): Result {
       error: `space-bus: a managed daemon is running for roster ${rosterPath} — run \`space-bus stop\` first before editing its server block`,
     };
   }
-  return editManifest(rosterPath, (current) => ({ ...current, server }));
+  return editManifest(rosterPath, (current) =>
+    isSharedManifest(current)
+      ? { ok: false, error: SHARED_OPERATOR_ONLY_ERROR }
+      : { ...current, server },
+  );
 }

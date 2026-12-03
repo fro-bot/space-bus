@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { AttachSeams } from "./attach";
 import { posixJoin, resolveManagedServer } from "./attach";
+import { manifestSchema } from "./config";
 import { discoveryFilePath } from "./discovery";
 
 async function sha256Hex16(input: string): Promise<string> {
@@ -27,13 +28,34 @@ function stubFetch(fn: (url: string) => Promise<Response>): void {
   globalThis.fetch = fn as any;
 }
 
-function makeSeams(overrides: Partial<AttachSeams> = {}): AttachSeams {
+// A realistic managed-roster document: the resolver must classify THIS
+// before it reads any discovery record.
+const MANAGED_ROSTER = JSON.stringify({
+  server: { managed: { command: ["harness", "serve"] } },
+  projects: [],
+});
+
+type SeamOverrides = Partial<AttachSeams> & {
+  /** Raw text of the roster file (null = unreadable). Default: managed roster. */
+  roster?: string | null;
+};
+
+/**
+ * `readTextFile` in `overrides` is the DISCOVERY reader (only called for
+ * `.../discovery.json`); the roster file is served separately so existing
+ * discovery fixtures keep their shape and path-recording assertions.
+ */
+function makeSeams(overrides: SeamOverrides = {}): AttachSeams {
+  const { roster, readTextFile, ...rest } = overrides;
+  const rosterText = roster === undefined ? MANAGED_ROSTER : roster;
+  const readDiscovery = readTextFile ?? (async () => DISCOVERY_JSON);
   return {
     realpath: async (p) => p,
-    readTextFile: async () => DISCOVERY_JSON,
+    readTextFile: async (p) =>
+      p.endsWith("/discovery.json") ? readDiscovery(p) : rosterText,
     env: async () => null,
     homeDir: async () => "/home/marcus",
-    ...overrides,
+    ...rest,
   };
 }
 
@@ -395,6 +417,301 @@ describe("resolveManagedServer", () => {
   });
 });
 
+describe("resolveManagedServer roster target gate", () => {
+  const LIVE_STALE_DISCOVERY = DISCOVERY_JSON; // a perfectly live-looking record
+
+  /** Seams that record every read and every fetch. */
+  function recording(roster: string | null) {
+    const reads: string[] = [];
+    let fetchCalls = 0;
+    stubFetch(async () => {
+      fetchCalls += 1;
+      return new Response(null, { status: 200 });
+    });
+    const seams: AttachSeams = {
+      realpath: async (p) => p,
+      readTextFile: async (p) => {
+        reads.push(p);
+        return p.endsWith("/discovery.json") ? LIVE_STALE_DISCOVERY : roster;
+      },
+      env: async () => null,
+      homeDir: async () => "/home/marcus",
+    };
+    return { seams, reads, fetches: () => fetchCalls };
+  }
+
+  const REG = "/srv/space-bus/registration.json";
+
+  test("valid v1 managed roster: roster read first, then discovery, then attach", async () => {
+    const { seams, reads, fetches } = recording(MANAGED_ROSTER);
+    const result = await resolveManagedServer("/home/marcus/proj", seams);
+    expect(result).toEqual({
+      ok: true,
+      baseUrl: "http://127.0.0.1:4096",
+      credentials: { username: "opencode", password: "test-password" },
+      alive: true,
+    });
+    expect(reads).toHaveLength(2);
+    expect(reads[0]).toBe("/home/marcus/proj/spacebus.json");
+    expect(reads[1]?.endsWith("/discovery.json")).toBe(true);
+    expect(fetches()).toBe(1);
+  });
+
+  test("managed roster keeps v1's lenient unknown sibling keys", async () => {
+    const { seams } = recording(
+      JSON.stringify({ server: { managed: {}, note: "x" }, projects: [] }),
+    );
+    const result = await resolveManagedServer("/home/marcus/proj", seams);
+    expect(result.ok).toBe(true);
+  });
+
+  test.each([
+    [
+      "external (baseUrl) roster",
+      { server: { baseUrl: "http://127.0.0.1:4096" }, projects: [] },
+      "externally managed",
+    ],
+    [
+      "valid v2 shared roster",
+      { server: { shared: { registrationPath: REG } }, projects: [] },
+      "shared",
+    ],
+    [
+      "shared mixed with managed",
+      {
+        server: { shared: { registrationPath: REG }, managed: {} },
+        projects: [],
+      },
+      "mixes",
+    ],
+    [
+      "shared mixed with baseUrl",
+      {
+        server: {
+          shared: { registrationPath: REG },
+          baseUrl: "http://127.0.0.1:4096",
+        },
+        projects: [],
+      },
+      "mixes",
+    ],
+    [
+      "baseUrl and managed together",
+      {
+        server: { baseUrl: "http://127.0.0.1:4096", managed: {} },
+        projects: [],
+      },
+      "not both",
+    ],
+    ["empty server block", { server: {}, projects: [] }, "none was present"],
+    [
+      "non-object server",
+      { server: "nope", projects: [] },
+      "must be an object",
+    ],
+    ["missing server block", { projects: [] }, "must be an object"],
+    [
+      "invalid shared designation",
+      { server: { shared: { registrationPath: "relative/x" } }, projects: [] },
+      "invalid v2 shared-service designation",
+    ],
+    [
+      "shared with extra keys",
+      {
+        server: { shared: { registrationPath: REG, password: "hunter2" } },
+        projects: [],
+      },
+      "invalid v2 shared-service designation",
+    ],
+    ["non-object roster document", ["x"], "must be an object"],
+  ] as const)(
+    "%s fails closed before any discovery read, even with a live stale record",
+    async (_name, doc, expected) => {
+      const { seams, reads, fetches } = recording(JSON.stringify(doc));
+      const result = await resolveManagedServer("/home/marcus/proj", seams);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toContain(expected);
+        expect(result.error).not.toContain("test-password");
+        expect(result.error).not.toContain("hunter2");
+        expect(result.error).not.toContain(REG);
+      }
+      // Only the roster itself was read: no discovery record, no v2
+      // registration file, no probe.
+      expect(reads).toEqual(["/home/marcus/proj/spacebus.json"]);
+      expect(fetches()).toBe(0);
+    },
+  );
+
+  // The v1 `managed` value is validated against the SAME shape config.ts's
+  // serverConfigSchema uses (managedServerConfigSchema ≡ contract's
+  // managedSpawnConfigSchema), not merely key presence.
+  test.each([
+    ["managed: null", null],
+    ["managed: a string", "harness serve"],
+    ["managed: a number", 1],
+    ["managed: true", true],
+    ["managed: an array", []],
+    ["command is a string", { command: "harness serve" }],
+    ["command has a non-string entry", { command: ["harness", 1] }],
+    ["command is null", { command: null }],
+    ["cwd is a number", { cwd: 7 }],
+    ["port is negative", { port: -1 }],
+    ["port is fractional", { port: 1.5 }],
+    ["port is a string", { port: "4096" }],
+  ] as const)(
+    "invalid v1 managed value (%s) fails closed before any discovery read",
+    async (_name, managed) => {
+      const { seams, reads, fetches } = recording(
+        JSON.stringify({ server: { managed }, projects: [] }),
+      );
+      const result = await resolveManagedServer("/home/marcus/proj", seams);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toContain("invalid `managed`");
+        expect(result.error).not.toContain("test-password");
+        expect(result.error).not.toContain("harness");
+      }
+      expect(reads).toEqual(["/home/marcus/proj/spacebus.json"]);
+      expect(fetches()).toBe(0);
+    },
+  );
+
+  test.each([
+    ["empty managed block", {}],
+    ["command only", { command: ["harness", "serve"] }],
+    ["cwd and port 0", { cwd: "/srv/w", port: 0 }],
+    ["unknown sibling keys inside managed (v1 leniency)", { extra: true }],
+  ] as const)(
+    "legitimate v1 managed value (%s) still attaches",
+    async (_name, managed) => {
+      const { seams, reads } = recording(
+        JSON.stringify({ server: { managed }, projects: [] }),
+      );
+      const result = await resolveManagedServer("/home/marcus/proj", seams);
+      expect(result.ok).toBe(true);
+      expect(reads).toHaveLength(2);
+    },
+  );
+
+  test.each([
+    [
+      "rejected promise",
+      async () => {
+        throw new Error("EACCES /secret/path password=hunter2");
+      },
+    ],
+    [
+      "synchronous throw",
+      (() => {
+        throw new Error("EACCES /secret/path password=hunter2");
+      }) as unknown as AttachSeams["readTextFile"],
+    ],
+    ["non-Error rejection", async () => Promise.reject("hunter2 raw string")],
+  ] as const)(
+    "a roster read that throws (%s) is a fixed ok:false result, never a throw or a leak",
+    async (_name, readTextFile) => {
+      let discoveryReads = 0;
+      let fetchCalls = 0;
+      stubFetch(async () => {
+        fetchCalls += 1;
+        return new Response(null, { status: 200 });
+      });
+      const seams: AttachSeams = {
+        realpath: async (p) => p,
+        readTextFile: async (p) => {
+          if (p.endsWith("/discovery.json")) {
+            discoveryReads += 1;
+            return LIVE_STALE_DISCOVERY;
+          }
+          return readTextFile(p);
+        },
+        env: async () => null,
+        homeDir: async () => "/home/marcus",
+      };
+      const result = await resolveManagedServer("/home/marcus/proj", seams);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(Object.keys(result).sort()).toEqual(["error", "ok"]);
+        expect(result.error).toContain("could not read");
+        expect(result.error).not.toContain("hunter2");
+        expect(result.error).not.toContain("/secret/path");
+        expect(result.error).not.toContain("EACCES");
+      }
+      expect(discoveryReads).toBe(0);
+      expect(fetchCalls).toBe(0);
+    },
+  );
+
+  test("unreadable roster fails closed before any discovery read", async () => {
+    const { seams, reads, fetches } = recording(null);
+    const result = await resolveManagedServer("/home/marcus/proj", seams);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("could not read");
+    expect(reads).toEqual(["/home/marcus/proj/spacebus.json"]);
+    expect(fetches()).toBe(0);
+  });
+
+  test("malformed roster JSON fails closed before any discovery read", async () => {
+    const { seams, reads, fetches } = recording("{not json");
+    const result = await resolveManagedServer("/home/marcus/proj", seams);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("not valid JSON");
+    expect(reads).toEqual(["/home/marcus/proj/spacebus.json"]);
+    expect(fetches()).toBe(0);
+  });
+
+  test("absent roster: error with no reads at all", async () => {
+    const { seams, reads, fetches } = recording(MANAGED_ROSTER);
+    const result = await resolveManagedServer("/home/marcus/proj", {
+      ...seams,
+      realpath: async () => null,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("no spacebus.json");
+    expect(reads).toEqual([]);
+    expect(fetches()).toBe(0);
+  });
+
+  test("failure results carry only { ok:false, error } (no credentials/baseUrl leak)", async () => {
+    const { seams } = recording(
+      JSON.stringify({ server: { baseUrl: "http://127.0.0.1:4096" } }),
+    );
+    const result = await resolveManagedServer("/home/marcus/proj", seams);
+    expect(Object.keys(result).sort()).toEqual(["error", "ok"]);
+  });
+});
+
+describe("attach managed gate <-> config.ts serverConfigSchema parity", () => {
+  test.each([
+    null,
+    "x",
+    1,
+    [],
+    {},
+    { command: ["a"] },
+    { command: "a" },
+    { command: [1] },
+    { cwd: 1 },
+    { port: -1 },
+    { port: 1.5 },
+    { port: 0 },
+    { extra: true },
+  ] as const)(
+    "accepts/rejects `managed: %p` exactly as the v1 config schema does",
+    async (managed) => {
+      const doc = { server: { managed }, projects: [] };
+      const configAccepts = manifestSchema.safeParse(doc).success;
+      stubFetch(async () => new Response(null, { status: 200 }));
+      const result = await resolveManagedServer(
+        "/home/marcus/proj",
+        makeSeams({ roster: JSON.stringify(doc) }),
+      );
+      expect(result.ok).toBe(configAccepts);
+    },
+  );
+});
+
 describe("attach.ts <-> discovery.ts discovery-path parity", () => {
   test("attach's computed discovery path matches discoveryFilePath() for sample roster paths", async () => {
     const homeDir = "/home/marcus";
@@ -412,21 +729,17 @@ describe("attach.ts <-> discovery.ts discovery-path parity", () => {
       ];
 
       for (const rosterPath of samplePaths) {
-        const seams = makeSeams({
+        const readPaths: string[] = [];
+        const testSeams = makeSeams({
           homeDir: async () => homeDir,
           env: async (name) =>
             name === "XDG_STATE_HOME" ? xdgStateHome : null,
-        });
-
-        const readPaths: string[] = [];
-        const testSeams: AttachSeams = {
-          ...seams,
           realpath: async () => rosterPath,
           readTextFile: async (p) => {
             readPaths.push(p);
             return DISCOVERY_JSON;
           },
-        };
+        });
         stubFetch(async () => new Response(null, { status: 200 }));
 
         await resolveManagedServer("/irrelevant", testSeams);

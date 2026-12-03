@@ -336,3 +336,48 @@ describe("registry: scratch fixtures do not outlive their test", () => {
     expect(scratchDirs).toEqual([]);
   });
 });
+
+describe("registry: v2 shared designation is metadata-only", () => {
+  const V2 = {
+    server: { shared: { registrationPath: "/var/run/opencode/reg.json" } },
+    projects: [{ name: "svc", path: "~/svc", description: "svc" }],
+  };
+
+  function makeFile(doc: unknown): string {
+    const dir = makeScratchDir("space-bus-v2-roster-");
+    const path = join(dir, "spacebus.json");
+    writeFileSync(path, JSON.stringify(doc));
+    return path;
+  }
+
+  test("an existing v2 roster registers, resolves and lists offline without rewriting the roster", () => {
+    const path = makeFile(V2);
+    const before = readFileSync(path, "utf8");
+    expect(registerRoster("shared", path)).toEqual({ ok: true });
+    const resolved = resolveRosterByName("shared");
+    expect(resolved.ok).toBe(true);
+    if (resolved.ok) expect(resolved.path).toBe(realpathSync(path));
+    expect(setDefaultRoster("shared")).toEqual({ ok: true });
+    expect(unregisterRoster("shared")).toEqual({ ok: true });
+    expect(readFileSync(path, "utf8")).toBe(before);
+  });
+
+  test("mixed or malformed v2 rosters are refused at registration (never accepted as v1)", () => {
+    for (const server of [
+      {
+        shared: { registrationPath: "/a/b.json" },
+        baseUrl: "http://127.0.0.1:4096",
+      },
+      { shared: { registrationPath: "/a/b.json" }, managed: {} },
+      { shared: {} },
+      { shared: { registrationPath: "rel.json" } },
+      { shared: { registrationPath: "/a/b.json", password: "x" } },
+    ]) {
+      const path = makeFile({ ...V2, server });
+      const result = registerRoster("bad", path);
+      expect(result.ok).toBe(false);
+    }
+    const read = readRegistry();
+    expect(read.ok && read.registry.rosters.length).toBe(0);
+  });
+});
