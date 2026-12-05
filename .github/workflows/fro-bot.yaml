@@ -434,4 +434,5 @@ jobs:
               || ''
             }}
           opencode-config: ${{ secrets.OPENCODE_CONFIG }}
+          systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
           prompt: ${{ env.TASK_PROMPT }}
