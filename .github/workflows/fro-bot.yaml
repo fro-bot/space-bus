@@ -403,7 +403,7 @@ jobs:
 
       - name: Run Fro Bot
         id: fro-bot-agent
-        uses: fro-bot/agent@c1e055a1de5a87c7dd5369081d9750581676dbef # v0.159.0
+        uses: fro-bot/agent@4f5f8bbcd9659c14729a12204f4a13815eae5c99 # v0.162.0
         env:
           OPENCODE_PROMPT_ARTIFACT: "true"
           TASK_PROMPT: >-
@@ -434,4 +434,5 @@ jobs:
               || ''
             }}
           opencode-config: ${{ secrets.OPENCODE_CONFIG }}
+          systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
           prompt: ${{ env.TASK_PROMPT }}
