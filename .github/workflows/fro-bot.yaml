@@ -421,11 +421,14 @@ jobs:
           auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
           # One expression, mutually exclusive tiers; each tier falls back to
           # FRO_BOT_MODEL inside its own condition, so an unset tier variable
-          # never hands the choice to another tier.
+          # never hands the choice to another tier. The trailing `|| ''` keeps the
+          # input empty (the action's default) when a tier resolves to nothing;
+          # without it a pull_request with neither variable set yields `false`.
           model: >-
             ${{
               (github.event_name == 'pull_request' && (vars.FRO_BOT_MODEL_REVIEW || vars.FRO_BOT_MODEL))
               || (github.event_name != 'pull_request' && (vars.FRO_BOT_MODEL_ACT || vars.FRO_BOT_MODEL))
+              || ''
             }}
           # The autoheal pass and dispatched prompts deliver fixes as branch + PR; the default (working-dir) discards them.
           # Empty everywhere else, which the action treats as unset.
