@@ -49,7 +49,7 @@ The Fro Bot agent (`.github/workflows/fro-bot.yaml`) works under these rules, in
 - Pull requests are reviewed read-only against the base checkout; PR-head code is never executed. This includes pull requests opened by the `fro-bot` user.
 - Dispatched prompts and the daily pass deliver changes as a branch and a pull request (`output-mode: branch-pr`), never as a direct push to `main`.
 - Dependency and version bumps belong to Renovate; the agent changes them only to remediate a confirmed critical/high advisory.
-- The agent's model comes from a repository variable chosen by the kind of work (`FRO_BOT_MODEL_REVIEW`, `FRO_BOT_MODEL_ACT`), falling back to `FRO_BOT_MODEL`.
+- The agent's model comes from a repository variable chosen by the kind of work (`FRO_BOT_MODEL_REVIEW`, `FRO_BOT_MODEL_ACT`), falling back to `FRO_BOT_MODEL`. The tiers are mutually exclusive and each falls back inside its own condition, so an unset tier variable never hands the choice to the other tier.
 - Checkouts in workflows that run on pull requests, issues or comments set `persist-credentials: false`, and agent steps run with `isolate-agent`.
 
 ## Dev loop
