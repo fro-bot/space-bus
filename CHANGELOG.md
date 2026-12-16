@@ -1,5 +1,11 @@
 # @fro.bot/space-bus
 
+## 0.18.1
+
+### Patch Changes
+
+- b9d812b: Prevent concurrent callers from spawning duplicate managed servers when they reclaim the same stale lock or cannot verify a live lock owner.
+
 ## 0.18.0
 
 ### Minor Changes
