@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import {
   existsSync,
   mkdirSync,
@@ -22,6 +23,7 @@ import {
   isAlive,
   lockFilePath,
   readDiscovery,
+  readLockFile,
   releaseLock,
   removeDiscoveryIfMatches,
   stateDirFor,
@@ -325,6 +327,34 @@ exec /bin/ps "$@"
     } finally {
       releaseLock(owner);
     }
+  });
+
+  test("spawn lock I/O errors identify the operation and code without exposing the token", () => {
+    let token = "";
+    let path = "";
+    let message = "";
+    const spy = spyOn(fs, "linkSync").mockImplementation((source) => {
+      path = String(source);
+      token = readLockFile(path)?.token ?? "";
+      throw Object.assign(new Error(`link failed: ${path} (${token})`), {
+        code: "EIO",
+        syscall: "link",
+      });
+    });
+    try {
+      acquireLock(rosterPath);
+    } catch (err) {
+      message = (err as Error).message;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(token.length).toBeGreaterThan(0);
+    expect(path.includes(token)).toBe(false);
+    expect(message.includes(token)).toBe(false);
+    expect(message.includes(path)).toBe(false);
+    expect(message).toContain("link");
+    expect(message).toContain("EIO");
+    expect(fs.readdirSync(stateDirFor(rosterPath))).toEqual([]);
   });
 
   test("releasing an old handle preserves a later lock from the same process", () => {

@@ -36,6 +36,7 @@ import {
   readDiscovery,
   readLockFile,
   readProvisional,
+  reclaimGuardPath,
   releaseLock,
   removeDiscoveryIfExact,
   removeDiscoveryIfMatches,
@@ -285,28 +286,32 @@ async function waitForDiscoveryOrFail(
 ): Promise<ServerHandle> {
   const deadline = Date.now() + budgetMs;
   const lockPath = lockFilePath(rosterPath);
+  const guard = reclaimGuardPath(lockPath);
   while (Date.now() < deadline) {
     // attachOrRefuse below can reap a stale record: re-check eligibility each
     // poll, since the roster may have been repointed while we waited.
     assertLifecycleAllowed(rosterPath, "wait for the managed server");
-    // Check discovery first: the winner writes discovery BEFORE releasing
-    // the lock on the success path (see spawnAndWaitReady/ensureServer), so
-    // checking discovery ahead of the lock-liveness check below can't
-    // false-fast-fail a winner that just succeeded.
+    // Reclaim renames the guard over the stale lock. Read in that order so
+    // the rename cannot hide both the guard and the new owner. The winner
+    // publishes discovery before releasing the lock, so check discovery last.
+    const reclaiming = existsSync(guard);
+    const lockInfo = readLockFile(lockPath);
     const handle = attachOrRefuse(rosterPath);
     if (handle) return handle;
-
-    const lockInfo = readLockFile(lockPath);
-    if (!lockInfo || ownerState(lockInfo.pid, lockInfo.startTime) === "dead") {
-      // The lock is gone (winner released it, e.g. after a failed spawn or
-      // readiness timeout) or its recorded owner is dead, and still no
-      // discovery file appeared — the winner failed. Don't wait out the
-      // full budget for something that will never arrive.
+    if (
+      !reclaiming &&
+      (!lockInfo || ownerState(lockInfo.pid, lockInfo.startTime) === "dead")
+    ) {
       throw new Error(
         `space-bus: the process starting the managed server for roster ${rosterPath} failed before it could finish (lock released without a discovery file) — check its log for details`,
       );
     }
     await sleep(POLL_INTERVAL_MS);
+  }
+  if (existsSync(guard)) {
+    throw new Error(
+      `space-bus: timed out after ${budgetMs}ms waiting for spawn lock reclaim at ${guard}. Do not remove this guard unless all managed server startup attempts for roster ${rosterPath} have stopped. Then remove only the guard and retry.`,
+    );
   }
   const lockInfo = readLockFile(lockPath);
   const holder = lockInfo ? `pid ${lockInfo.pid}` : "an unknown holder";

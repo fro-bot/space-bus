@@ -71,6 +71,10 @@ export function lockFilePath(rosterPath: string): string {
   return join(stateDirFor(rosterPath), "spawn.lock");
 }
 
+export function reclaimGuardPath(lockPath: string): string {
+  return `${lockPath}.reclaim`;
+}
+
 export function logFilePath(rosterPath: string): string {
   return join(stateDirFor(rosterPath), "server.log");
 }
@@ -370,6 +374,18 @@ function tryLink(source: string, target: string): boolean {
 
 /** Returns null if another process owns or is reclaiming the spawn lock. */
 export function acquireLock(rosterPath: string): LockHandle | null {
+  try {
+    return tryAcquireLock(rosterPath);
+  } catch (err) {
+    // CLI and MCP surface this message. Never forward raw paths or lock data.
+    const { syscall, code } = (err ?? {}) as NodeJS.ErrnoException;
+    throw new Error(
+      `space-bus: failed to acquire spawn lock (${syscall ?? "I/O"}: ${code ?? "unknown"})`,
+    );
+  }
+}
+
+function tryAcquireLock(rosterPath: string): LockHandle | null {
   const dir = stateDirFor(rosterPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
@@ -382,7 +398,7 @@ export function acquireLock(rosterPath: string): LockHandle | null {
     token,
   };
 
-  const temp = `${target}.tmp.${token}`;
+  const temp = `${target}.tmp.${randomBytes(8).toString("hex")}`;
   const fd = openSync(temp, "wx", 0o600);
   try {
     writeFileSync(fd, JSON.stringify(lock));
@@ -405,7 +421,7 @@ function reclaimLock(temp: string, target: string): boolean {
   // Serialize the recheck and replacement, not the potentially slow ps call.
   // Renaming the mutex publishes the winner and drops the mutex in one step.
   // A crash before rename leaves the mutex in place; never steal it by age.
-  const mutex = `${target}.reclaim`;
+  const mutex = reclaimGuardPath(target);
   if (!tryLink(temp, mutex)) return false;
   let published = false;
   try {
