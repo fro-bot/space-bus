@@ -7,21 +7,8 @@
  * serializes spawning the daemon; this one (`service.lock`) serializes the
  * launchd lifecycle (print -> bootout -> plist write -> bootstrap -> verify).
  *
- * It deliberately does NOT reuse `acquireLock`/`releaseLock`:
- *  - `acquireLock` reclaims a dead owner's lock with read -> unlink -> create.
- *    Two contenders can both read the same dead lock; the slower one then
- *    unlinks the faster one's NEW, live lock. Here reclaim runs under a short
- *    mutex and re-reads the lock to confirm it is unchanged before unlinking.
- *  - `releaseLock` unlinks unconditionally. Here release only unlinks a lock
- *    whose token is still ours.
- *  - `acquireLock` records an empty start time when `ps` fails and then treats
- *    that live owner as dead, treats any `kill(pid, 0)` error (including EPERM)
- *    as "dead", keys identity on `comm` (which can change) and reclaims an
- *    unparsable lock by age. Here, an owner is dead only when its pid is
- *    provably gone (ESRCH) or provably a different process (its start time is
- *    readable and differs); anything uncertain counts as live. A malformed or
- *    incomplete lock is NEVER reclaimed automatically: age is not evidence of
- *    death (a writer paused between create and write can resume later).
+ * Unlike the spawn lock, this uses only the process start time for identity
+ * and never reclaims a malformed lock by age.
  *
  * Semantics: fail-fast (never waits), cross-process (an O_EXCL file under the
  * roster's state dir), and not re-entrant (a second acquire in the same

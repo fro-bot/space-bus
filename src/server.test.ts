@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -16,6 +18,7 @@ import {
   captureIdentity,
   discoveryFilePath,
   isAlive,
+  lockFilePath,
   logFilePath,
   provisionalFilePath,
   readDiscovery,
@@ -440,6 +443,77 @@ describe("server lifecycle", () => {
       expect(readDiscovery(rosterPath)).toBeNull();
     } finally {
       if (lock) releaseLock(lock);
+    }
+  });
+
+  test.each([
+    JSON.stringify({ pid: 2_147_483_000, startTime: "gone", since: 0 }),
+    "not json",
+  ])(
+    "a waiter arriving during reclaim attaches to the winner: %s",
+    async (body) => {
+      const target = lockFilePath(rosterPath);
+      mkdirSync(stateDirFor(rosterPath), { recursive: true });
+      writeFileSync(target, body);
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(target, old, old);
+
+      // Start the loser while the guard exists but the stale lock is still visible.
+      let waiting: Promise<ServerHandle> | undefined;
+      const rename = fs.renameSync;
+      const spy = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+        if (from === `${target}.reclaim`) waiting = ensureServer(rosterPath);
+        rename(from, to);
+      });
+      let starting: Promise<ServerHandle>;
+      try {
+        starting = ensureServer(rosterPath);
+      } finally {
+        spy.mockRestore();
+      }
+      const [winner, waiter] = await Promise.allSettled([starting, waiting]);
+      if (winner.status === "rejected") throw winner.reason;
+      spawnedPids.push(winner.value.pid);
+      if (waiter.status === "rejected") throw waiter.reason;
+      expect(waiter.value?.pid).toBe(winner.value.pid);
+      expect(waiter.value?.baseUrl).toBe(winner.value.baseUrl);
+    },
+  );
+
+  test("an abandoned reclaim guard gets safe recovery guidance at timeout", async () => {
+    mkdirSync(stateDirFor(rosterPath), { recursive: true });
+    const target = lockFilePath(rosterPath);
+    const guard = `${target}.reclaim`;
+    const dead = JSON.stringify({
+      pid: 2_147_483_000,
+      startTime: "gone",
+      since: 0,
+    });
+    writeFileSync(target, dead);
+    writeFileSync(guard, dead);
+    await expect(
+      ensureServer(rosterPath, { lockWaitBudgetMs: 100 }),
+    ).rejects.toThrow(
+      /timed out.*spawn\.lock\.reclaim.*[Dd]o not remove.*unless/,
+    );
+    expect(readFileSync(guard, "utf8")).toBe(dead);
+    expect(readFileSync(target, "utf8")).toBe(dead);
+  });
+
+  test("a waiter gives a live lock owner with unknown identity time to finish", async () => {
+    mkdirSync(stateDirFor(rosterPath), { recursive: true });
+    const target = lockFilePath(rosterPath);
+    writeFileSync(
+      target,
+      JSON.stringify({ pid: process.pid, startTime: "", since: Date.now() }),
+    );
+    try {
+      await expect(
+        ensureServer(rosterPath, { lockWaitBudgetMs: 100 }),
+      ).rejects.toThrow(`waiting for pid ${process.pid}`);
+      expect(readDiscovery(rosterPath)).toBeNull();
+    } finally {
+      rmSync(target, { force: true });
     }
   });
 

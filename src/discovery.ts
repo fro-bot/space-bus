@@ -14,6 +14,7 @@ import {
   closeSync,
   existsSync,
   constants as fsConstants,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -68,6 +69,10 @@ export function discoveryFilePath(rosterPath: string): string {
 
 export function lockFilePath(rosterPath: string): string {
   return join(stateDirFor(rosterPath), "spawn.lock");
+}
+
+export function reclaimGuardPath(lockPath: string): string {
+  return `${lockPath}.reclaim`;
 }
 
 export function logFilePath(rosterPath: string): string {
@@ -343,85 +348,93 @@ export const lockFileSchema = z.object({
   pid: z.number().int().min(2),
   startTime: z.string(),
   since: z.number(),
+  token: z.string().optional(), // Older locks have no token.
 });
 
 export type LockFile = z.infer<typeof lockFileSchema>;
 
 export interface LockHandle {
   rosterPath: string;
+  token: string;
 }
 
-/**
- * Grace window (ms) before a null/corrupt lock file is eligible for
- * reclaim. A winner of the O_EXCL race can be preempted between creating
- * the file and writing its contents, leaving a momentarily empty/unparsable
- * file that belongs to a live writer — treating that as "stale" immediately
- * would let a contender steal the lock out from under them. Only a lock
- * file older than this grace, and still null/corrupt, is reclaimed as
- * genuinely abandoned (e.g. a winner that crashed before finishing the
- * write). Dead-owner reclaim (valid, parseable lock; owner pid confirmed
- * dead) is unaffected — that stays immediate.
- */
+// Legacy writers could leave a partial file between creation and write.
 const CORRUPT_LOCK_GRACE_MS = 2_000;
 
-/**
- * Acquires the per-roster spawn lock via O_EXCL create. Arbitration: a
- * lock is stale ONLY when its owner is dead (identity-checked) — age never
- * preempts a live owner. Returns a handle on success, or null if the lock
- * is currently held by a verified-live owner.
- */
+/** Publish a complete lock without replacing an existing holder. */
+function tryLink(source: string, target: string): boolean {
+  try {
+    linkSync(source, target);
+    return true;
+  } catch (err) {
+    if (isErrnoCode(err, "EEXIST")) return false;
+    throw err;
+  }
+}
+
+/** Returns null if another process owns or is reclaiming the spawn lock. */
 export function acquireLock(rosterPath: string): LockHandle | null {
+  try {
+    return tryAcquireLock(rosterPath);
+  } catch (err) {
+    // CLI and MCP surface this message. Never forward raw paths or lock data.
+    const { syscall, code } = (err ?? {}) as NodeJS.ErrnoException;
+    throw new Error(
+      `space-bus: failed to acquire spawn lock (${syscall ?? "I/O"}: ${code ?? "unknown"})`,
+    );
+  }
+}
+
+function tryAcquireLock(rosterPath: string): LockHandle | null {
   const dir = stateDirFor(rosterPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   const target = lockFilePath(rosterPath);
-
-  const identity = captureIdentity(process.pid) ?? "";
+  const token = randomBytes(16).toString("hex");
   const lock: LockFile = {
     pid: process.pid,
-    startTime: identity,
+    startTime: captureIdentity(process.pid) ?? "",
     since: Date.now(),
+    token,
   };
 
-  if (tryCreateLockFile(target, lock)) {
-    return { rosterPath };
-  }
-
-  // Contended — inspect the existing lock. Reclaim it if its recorded
-  // owner is dead (immediate — a valid, parseable lock with a confirmed-
-  // dead owner is unambiguously abandoned), or if it's corrupt/unparseable
-  // AND older than CORRUPT_LOCK_GRACE_MS (a fresh null/corrupt lock may
-  // belong to a live winner preempted between O_EXCL create and
-  // writeFileSync — reclaiming it immediately would steal the lock out
-  // from under them; only reclaim once it's old enough to be genuinely
-  // abandoned).
-  const existing = readLockFile(target);
-  if (existing) {
-    if (verifyIdentity(existing.pid, existing.startTime)) return null;
-  } else if (!isOlderThan(target, CORRUPT_LOCK_GRACE_MS)) {
-    return null;
-  }
-
+  const temp = `${target}.tmp.${randomBytes(8).toString("hex")}`;
+  const fd = openSync(temp, "wx", 0o600);
   try {
-    unlinkSync(target);
-  } catch (err) {
-    if (!isEnoent(err)) throw err;
+    writeFileSync(fd, JSON.stringify(lock));
+    if (tryLink(temp, target) || reclaimLock(temp, target)) {
+      return { rosterPath, token };
+    }
+    return null;
+  } finally {
+    closeQuietly(fd);
+    unlinkQuietly(temp);
   }
-  if (tryCreateLockFile(target, lock)) {
-    return { rosterPath };
-  }
-
-  return null;
 }
 
-/**
- * True if the file's mtime is older than `ageMs`. Used to gate reclaim of
- * a null/corrupt lock file — treats a stat failure (file vanished between
- * the read and the stat, e.g. the live writer finished and released it) as
- * "not old enough to reclaim", which is safe: the caller's next
- * `tryCreateLockFile` attempt will simply succeed against the now-absent
- * file.
- */
+function reclaimLock(temp: string, target: string): boolean {
+  const seen = readLockText(target);
+  if (seen === null) return tryLink(temp, target); // Released since our attempt.
+  const owner = parseLockFile(seen);
+  if (owner && ownerState(owner.pid, owner.startTime) !== "dead") return false;
+
+  // Serialize the recheck and replacement, not the potentially slow ps call.
+  // Renaming the mutex publishes the winner and drops the mutex in one step.
+  // A crash before rename leaves the mutex in place; never steal it by age.
+  const mutex = reclaimGuardPath(target);
+  if (!tryLink(temp, mutex)) return false;
+  let published = false;
+  try {
+    if (readLockText(target) !== seen) return false;
+    if (!owner && !isOlderThan(target, CORRUPT_LOCK_GRACE_MS)) return false;
+    renameSync(mutex, target);
+    published = true;
+    return true;
+  } finally {
+    if (!published) unlinkQuietly(mutex);
+  }
+}
+
 function isOlderThan(path: string, ageMs: number): boolean {
   try {
     return Date.now() - statSync(path).mtimeMs > ageMs;
@@ -536,56 +549,47 @@ export function startupInProgress(
   return null;
 }
 
-/**
- * Releases the spawn lock. Swallows ALL unlink errors (not just ENOENT) —
- * this typically runs in a `finally` after spawning/readiness work, and a
- * failure here (e.g. permissions, race with an external cleanup) must
- * never replace or mask a primary error already in flight.
- */
+/** Best-effort: a stale handle must not release a successor's lock. */
 export function releaseLock(handle: LockHandle): void {
-  try {
-    unlinkSync(lockFilePath(handle.rosterPath));
-  } catch {
-    // best-effort — never throw over a caller's primary error.
+  const target = lockFilePath(handle.rosterPath);
+  if (handle.token && readLockFile(target)?.token === handle.token) {
+    unlinkQuietly(target);
   }
 }
 
-/** Reads the current lock holder, or null if no lock file / it's corrupt. */
-export function readLockFile(target: string): LockFile | null {
-  let raw: string;
+function unlinkQuietly(path: string): void {
   try {
-    raw = readFileSync(target, "utf8");
+    unlinkSync(path);
   } catch {
-    return null;
+    // Cleanup must not mask a successful acquisition or the caller's error.
   }
-  let json: unknown;
-  try {
-    json = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  const parsed = lockFileSchema.safeParse(json);
-  return parsed.success ? parsed.data : null;
 }
 
-function tryCreateLockFile(target: string, lock: LockFile): boolean {
-  let fd: number;
+function readLockText(target: string): string | null {
   try {
-    fd = openSync(
-      target,
-      fsConstants.O_EXCL | fsConstants.O_CREAT | fsConstants.O_WRONLY,
-      0o600,
-    );
+    return readFileSync(target, "utf8");
   } catch (err) {
-    if (isErrnoCode(err, "EEXIST")) return false;
+    if (isEnoent(err)) return null;
     throw err;
   }
+}
+
+function parseLockFile(raw: string): LockFile | null {
   try {
-    writeFileSync(fd, JSON.stringify(lock));
-  } finally {
-    closeQuietly(fd);
+    const parsed = lockFileSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
   }
-  return true;
+}
+
+/** Reads the current lock holder, or null if absent, unreadable or corrupt. */
+export function readLockFile(target: string): LockFile | null {
+  try {
+    return parseLockFile(readFileSync(target, "utf8"));
+  } catch {
+    return null;
+  }
 }
 
 // --- Helpers -----------------------------------------------------------
