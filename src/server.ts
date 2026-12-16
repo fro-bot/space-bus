@@ -31,6 +31,7 @@ import {
   type LockHandle,
   lockFilePath,
   logFilePath,
+  ownerState,
   provisionalFilePath,
   readDiscovery,
   readLockFile,
@@ -296,9 +297,7 @@ async function waitForDiscoveryOrFail(
     if (handle) return handle;
 
     const lockInfo = readLockFile(lockPath);
-    const winnerAlive =
-      lockInfo !== null && verifyIdentity(lockInfo.pid, lockInfo.startTime);
-    if (!winnerAlive) {
+    if (!lockInfo || ownerState(lockInfo.pid, lockInfo.startTime) === "dead") {
       // The lock is gone (winner released it, e.g. after a failed spawn or
       // readiness timeout) or its recorded owner is dead, and still no
       // discovery file appeared — the winner failed. Don't wait out the

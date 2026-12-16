@@ -217,8 +217,10 @@ describe("discovery", () => {
   test("acquireLock succeeds when no lock exists, and releaseLock clears it", () => {
     const handle = acquireLock(rosterPath);
     expect(handle).not.toBeNull();
-    expect(readDiscovery).toBeDefined(); // sanity import usage
+    const target = lockFilePath(rosterPath);
+    expect(statSync(target).mode & 0o777).toBe(0o600);
     releaseLock(handle as NonNullable<typeof handle>);
+    expect(existsSync(target)).toBe(false);
   });
 
   test("a second acquireLock returns null while the first is held by a live owner", () => {
@@ -229,6 +231,113 @@ describe("discovery", () => {
       expect(second).toBeNull();
     } finally {
       releaseLock(first as NonNullable<typeof first>);
+    }
+  });
+
+  function startWaiter(path: string) {
+    return Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `import { acquireLock } from "./discovery.ts";
+         console.log(acquireLock(process.env.ROSTER) ? "won" : "busy");`,
+      ],
+      {
+        cwd: import.meta.dir,
+        env: { ...process.env, PATH: path, ROSTER: rosterPath, BARRIER: dir },
+        stdout: "pipe",
+      },
+    );
+  }
+
+  test("two waiters reclaiming the same stale lock cannot both win", async () => {
+    const target = lockFilePath(rosterPath);
+    mkdirSync(stateDirFor(rosterPath), { recursive: true });
+    writeFileSync(
+      target,
+      JSON.stringify({ pid: process.pid, startTime: "recycled", since: 0 }),
+    );
+    // Block only the child's lookup of the old owner, after it read the lock.
+    writeFileSync(
+      join(dir, "ps"),
+      `#!/bin/sh
+if [ "$2" = "${process.pid}" ]; then
+  : > "$BARRIER/ready"
+  while [ ! -e "$BARRIER/resume" ] && kill -0 ${process.pid} 2>/dev/null; do sleep 0.01; done
+fi
+exec /bin/ps "$@"
+`,
+      { mode: 0o700 },
+    );
+    const waiter = startWaiter(`${dir}:${process.env.PATH}`);
+    let winner: ReturnType<typeof acquireLock> = null;
+    try {
+      const deadline = Date.now() + 3000;
+      while (!existsSync(join(dir, "ready"))) {
+        if (Date.now() > deadline) throw new Error("waiter did not reach ps");
+        await Bun.sleep(10);
+      }
+      winner = acquireLock(rosterPath);
+      expect(winner).not.toBeNull();
+      const held = readFileSync(target, "utf8");
+      writeFileSync(join(dir, "resume"), "");
+      expect(await waiter.exited).toBe(0);
+      expect(await new Response(waiter.stdout).text()).toBe("busy\n");
+      expect(readFileSync(target, "utf8")).toBe(held);
+    } finally {
+      writeFileSync(join(dir, "resume"), "");
+      await waiter.exited;
+      if (winner) releaseLock(winner);
+    }
+  });
+
+  test.each([
+    JSON.stringify({ pid: 2_147_483_000, startTime: "gone", since: 0 }),
+    "not json",
+  ])("a concurrent reclaim protects the stale lock: %s", (body) => {
+    const target = lockFilePath(rosterPath);
+    mkdirSync(stateDirFor(rosterPath), { recursive: true });
+    writeFileSync(target, body);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(target, old, old);
+    writeFileSync(`${target}.reclaim`, "other waiter");
+    expect(acquireLock(rosterPath)).toBeNull();
+    expect(readFileSync(target, "utf8")).toBe(body);
+    expect(readFileSync(`${target}.reclaim`, "utf8")).toBe("other waiter");
+  });
+
+  test("a live owner with no recorded identity keeps its lock", () => {
+    const target = lockFilePath(rosterPath);
+    mkdirSync(stateDirFor(rosterPath), { recursive: true });
+    const body = JSON.stringify({ pid: process.pid, startTime: "", since: 0 });
+    writeFileSync(target, body);
+    expect(acquireLock(rosterPath)).toBeNull();
+    expect(readFileSync(target, "utf8")).toBe(body);
+  });
+
+  test("a waiter without ps cannot steal a live owner's lock", async () => {
+    const owner = acquireLock(rosterPath);
+    if (!owner) throw new Error("expected to acquire lock");
+    try {
+      const waiter = startWaiter(dir);
+      expect(await waiter.exited).toBe(0);
+      expect(await new Response(waiter.stdout).text()).toBe("busy\n");
+    } finally {
+      releaseLock(owner);
+    }
+  });
+
+  test("releasing an old handle preserves a later lock from the same process", () => {
+    const first = acquireLock(rosterPath);
+    if (!first) throw new Error("expected to acquire lock");
+    releaseLock(first);
+    const next = acquireLock(rosterPath);
+    if (!next) throw new Error("expected to reacquire lock");
+    try {
+      releaseLock(first);
+      expect(acquireLock(rosterPath)).toBeNull();
+    } finally {
+      releaseLock(next);
     }
   });
 

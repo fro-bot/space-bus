@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -16,6 +17,7 @@ import {
   captureIdentity,
   discoveryFilePath,
   isAlive,
+  lockFilePath,
   logFilePath,
   provisionalFilePath,
   readDiscovery,
@@ -440,6 +442,23 @@ describe("server lifecycle", () => {
       expect(readDiscovery(rosterPath)).toBeNull();
     } finally {
       if (lock) releaseLock(lock);
+    }
+  });
+
+  test("a waiter gives a live lock owner with unknown identity time to finish", async () => {
+    mkdirSync(stateDirFor(rosterPath), { recursive: true });
+    const target = lockFilePath(rosterPath);
+    writeFileSync(
+      target,
+      JSON.stringify({ pid: process.pid, startTime: "", since: Date.now() }),
+    );
+    try {
+      await expect(
+        ensureServer(rosterPath, { lockWaitBudgetMs: 100 }),
+      ).rejects.toThrow(`waiting for pid ${process.pid}`);
+      expect(readDiscovery(rosterPath)).toBeNull();
+    } finally {
+      rmSync(target, { force: true });
     }
   });
 
