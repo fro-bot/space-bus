@@ -46,8 +46,7 @@ type LockContent = z.infer<typeof lockSchema>;
 
 export type ServiceLock = { release: () => void };
 export type AcquireResult =
-  | { ok: true; lock: ServiceLock }
-  | { ok: false; error: string };
+  { ok: true; lock: ServiceLock } | { ok: false; error: string };
 
 export function serviceLockPath(stateDir: string): string {
   return join(stateDir, "service.lock");

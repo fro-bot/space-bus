@@ -507,8 +507,7 @@ function spawnSettings(
 }
 
 type Startable =
-  | { ok: true; managed: ManagedServerConfig }
-  | { ok: false; error: Error };
+  { ok: true; managed: ManagedServerConfig } | { ok: false; error: Error };
 
 /**
  * Whether a roster may START or PUBLISH a managed daemon right now: it must be
@@ -1121,9 +1120,7 @@ export async function reapSurvivingGroup(pid: number): Promise<void> {
 }
 
 export type SuperviseOutcome =
-  | { reason: "signal" }
-  | { reason: "died" }
-  | { reason: "hung" };
+  { reason: "signal" } | { reason: "died" } | { reason: "hung" };
 
 export interface SuperviseServerOptions {
   /** Interval between liveness ticks. Default `SUPERVISE_INTERVAL_MS`. */

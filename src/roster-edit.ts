@@ -52,8 +52,7 @@ import { inspectLive } from "./discovery";
 import { readRegistry, registerRoster } from "./registry";
 
 export type Result =
-  | { ok: true }
-  | { ok: false; error: string; fileCreated?: boolean };
+  { ok: true } | { ok: false; error: string; fileCreated?: boolean };
 
 export interface RosterProjectInput {
   name: string;

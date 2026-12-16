@@ -351,8 +351,7 @@ export async function kickstart(
 }
 
 export type PrintJobResult =
-  | { ok: true; loaded: boolean; pid?: number }
-  | { ok: false; error: string };
+  { ok: true; loaded: boolean; pid?: number } | { ok: false; error: string };
 
 /** Substrings launchd's `print` emits when a job is genuinely absent —
  * distinct from an exec failure (permission, IO, timeout, spawn error). */
