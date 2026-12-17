@@ -42,7 +42,7 @@ This is the **writer/lifecycle** side of the discovery file. The **reader** side
 
 A checklist for a shared local-server supervisor. Each item was a real hole caught across three review rounds (ce:review + two Oracle passes), not a hypothetical.
 
-1. **Spawn race → `O_EXCL` lock.** Concurrent first-callers resolve to exactly one spawn; losers wait for the winner's discovery file. **Age never preempts a live owner** (no steal → no double-spawn). A **dead** owner's lock is reclaimed immediately (identity-checked); a **corrupt/empty** lock is reclaimed only after a grace window (protects a live writer mid-write). Losers **fast-fail** when the lock is released without a discovery file appearing — the winner's spawn failed, so don't wait out the full budget.
+1. **Spawn race → `O_EXCL` lock.** Concurrent first-callers resolve to exactly one spawn; losers wait for the winner's discovery file. **Age never preempts a live owner** (no steal → no double-spawn). A **dead** owner's lock is reclaimed immediately (identity-checked; an owner whose identity can't be confirmed counts as live). Reclaim runs under a `.reclaim` guard file, re-reads the lock before swapping it in with `rename`, and each lock carries a random token so release only removes the caller's own lock. A **corrupt/empty** lock is reclaimed only after a grace window (protects a live writer mid-write). Losers **fast-fail** when the lock is released without a discovery file appearing — the winner's spawn failed, so don't wait out the full budget.
 2. **Verify the recorded leader's identity before signaling.** Capture start-time + `comm` at spawn (`ps -o lstart=,comm=`, locale-pinned `LC_ALL=C`); verify before initiating a normal stop or startup-recovery signal, whether it targets the group or a bare pid. A bare pid is reusable garbage — signaling on pid alone can kill an innocent recycled process. Applies to staleness reaping, `stop`, and orphan reaping. The exception is `reapSurvivingGroup`: group-only, it skips reaping while the recorded pid is alive and never falls back to a bare-pid signal. A narrow TOCTOU remains if the group exits and its pgid is recycled between its check and the signal.
 3. **Two-phase readiness.** Parse the resolved ephemeral port from the server's stdout line, then poll an **authenticated** endpoint. Classify: `401/403` → fail immediately (auth regression, never retry), connection-refused/timeout → retry to budget, child-process-died → fast-fail. Per-request `AbortSignal` timeout on the probe; split the overall budget so the log-read phase can't starve the HTTP-probe phase.
 4. **Escalated, confirmed stop.** SIGTERM → bounded poll for death → SIGKILL → confirm dead → **then** remove the discovery file. Never report `stopped: true` on a still-alive process; leave discovery intact if it somehow survives SIGKILL. Two other paths also remove discovery without a confirmed death: an identity mismatch (after a best-effort reap of a surviving group; returns `stopped: false`) and an unexpected non-EPERM error from `signalGroup` (treated as already gone). **Signal the process _group_, not the recorded pid** — the harness binary is a wrapper that spawns the real server as a child holding the port; killing only the wrapper leaks the child. See the [wrapper/child stop-leak bug](../integration-issues/managed-stop-leaked-wrapper-child-2026-07-05.md) for the full failure and the `process.kill(-pid, sig)` fix.
@@ -73,18 +73,30 @@ Any library, plugin, or CLI that spawns and supervises a **shared long-lived loc
 
 ## Examples
 
-**Lock reclaim guard** — live owner is untouchable; dead owner reclaimed now; corrupt lock only after grace:
+**Lock reclaim guard** — live or unverifiable owner is untouchable; dead owner reclaimed now; corrupt lock only after grace. The new lock is written to a temp file and published with `link`, so it is never seen half-written. Reclaim is serialized by a `.reclaim` guard file and swaps the lock in with one `rename`. An unlink-then-recreate sequence let two contenders both hold the lock ([#354](https://github.com/fro-bot/space-bus/issues/354), fixed in [#358](https://github.com/fro-bot/space-bus/pull/358)):
 
 ```ts
-// acquireLock, trimmed: runs after the first O_EXCL create attempt fails
-const existing = readLockFile(target);
-if (existing) {
-  if (verifyIdentity(existing.pid, existing.startTime)) return null; // live owner — never steal
-} else if (!isOlderThan(target, CORRUPT_LOCK_GRACE_MS)) {
-  return null; // empty/corrupt but fresh — a writer may be mid-write
+// reclaimLock, from src/discovery.ts: runs after linking our token-stamped temp lock to `target` fails
+const seen = readLockText(target);
+if (seen === null) return tryLink(temp, target); // released since our attempt
+const owner = parseLockFile(seen);
+if (owner && ownerState(owner.pid, owner.startTime) !== "dead") return false; // live or unknown — never steal
+
+const mutex = reclaimGuardPath(target); // `<lock>.reclaim`; never stolen by age
+if (!tryLink(temp, mutex)) return false; // another contender is reclaiming
+let published = false;
+try {
+  if (readLockText(target) !== seen) return false; // lock changed while we checked
+  if (!owner && !isOlderThan(target, CORRUPT_LOCK_GRACE_MS)) return false; // corrupt but fresh
+  renameSync(mutex, target); // publish the winner and drop the mutex in one step
+  published = true;
+  return true;
+} finally {
+  if (!published) unlinkQuietly(mutex);
 }
-// dead owner or aged-out corrupt lock — unlink and retry the O_EXCL create
 ```
+
+`releaseLock` unlinks the lock only if its `token` still matches the handle, so a stale holder cannot release a successor's lock.
 
 **Identity capture / verify** — a best-effort check: a recycled pid must match both start-time and comm to pass. `lstart` has one-second granularity, so a recycled pid running the same command within the same second can still match:
 
