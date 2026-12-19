@@ -32,10 +32,7 @@ import { readFileSync } from "node:fs";
 import { classifyServerBlock, hasSharedDesignation } from "./contract";
 
 export type LifecycleRefusalReason =
-  | "shared"
-  | "ambiguous"
-  | "unreadable"
-  | "invalid";
+  "shared" | "ambiguous" | "unreadable" | "invalid";
 
 export type LifecycleTarget =
   | { kind: "open"; basis: "missing" | "not-shared" }
