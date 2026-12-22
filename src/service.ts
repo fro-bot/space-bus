@@ -441,8 +441,7 @@ function ensureStateDir(stateDir: string): PreCreateLogResult {
 /** Narrows a `PrintJobResult` for callers that must fail honestly rather
  * than silently treating a probe failure as "job absent". */
 type JobProbeResult =
-  | { ok: true; loaded: boolean; pid?: number }
-  | { ok: false; error: string };
+  { ok: true; loaded: boolean; pid?: number } | { ok: false; error: string };
 
 async function probeJob(
   resolved: ResolvedDeps,
@@ -941,8 +940,7 @@ async function stopLocked(
 // --- start -----------------------------------------------------------------
 
 export type StartResult =
-  | { ok: true; label: string; pid?: number }
-  | { ok: false; error: string };
+  { ok: true; label: string; pid?: number } | { ok: false; error: string };
 
 export async function startService(
   rosterPath: string,

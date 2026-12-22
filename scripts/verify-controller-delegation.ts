@@ -1499,8 +1499,7 @@ export type Check = {
 export type V1Session = { id: string; directory?: string };
 export type TargetId = "ext" | "mgd";
 export type Observation<T> =
-  | { ok: true; value: T }
-  | { ok: false; reason: string };
+  { ok: true; value: T } | { ok: false; reason: string };
 export type HttpRead = { status: number; body: unknown };
 export type ModelHit = { cwd: string | null };
 
