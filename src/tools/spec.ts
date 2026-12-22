@@ -15,8 +15,7 @@ export type ZodNamespace = typeof z;
 /** What a tool returns: bare text, or text plus machine-readable metadata
  * (the v1 plugin `ToolResult` shape; v2 adapts it to `{content, metadata}`). */
 export type BusToolResult =
-  | string
-  | { output: string; metadata?: Record<string, unknown> };
+  string | { output: string; metadata?: Record<string, unknown> };
 
 /** Per-call context. Only the per-call directory is consumed — v1 hosts pass
  * it, v2 hosts do not (the v2 adapter owns directory resolution). */

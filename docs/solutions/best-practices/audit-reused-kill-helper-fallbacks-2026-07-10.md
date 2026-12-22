@@ -72,8 +72,7 @@ The fix makes the helper distinguish failure from absence with a discriminated u
 
 ```ts
 export type PrintJobResult =
-  | { ok: true; loaded: boolean; pid?: number }
-  | { ok: false; error: string };
+  { ok: true; loaded: boolean; pid?: number } | { ok: false; error: string };
 
 const NOT_LOADED_MARKERS = ["could not find", "no such process"];
 
