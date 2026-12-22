@@ -39,6 +39,8 @@ concurrency:
       || github.run_id
     }}
   cancel-in-progress: false
+  # Queue (not replace) a pending run so a third event on the same issue or PR cannot cancel a waiting second one.
+  queue: max
 
 env:
   PR_REVIEW_PROMPT: |
@@ -338,6 +340,9 @@ jobs:
   fro-bot:
     name: Fro Bot
     runs-on: ubuntu-latest
+    # Whole-job backstop: the agent's own execution timeout plus headroom for checkout, setup,
+    # S3 restore/persist and cleanup. Time spent queued does not count.
+    timeout-minutes: 45
     if: >-
       (
         github.event.pull_request == null ||
@@ -365,6 +370,10 @@ jobs:
           contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association || '')
         )
       )
+    concurrency:
+      group: fro-bot-action-session-store
+      cancel-in-progress: false
+      queue: max
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -413,6 +422,8 @@ jobs:
               || (github.event_name == 'pull_request' && env.PR_REVIEW_PROMPT)
               || ''
             }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
         with:
           isolate-agent: "true"
           trace-endpoint: https://traces.fro.bot/fro-bot/v1/traces
@@ -441,3 +452,9 @@ jobs:
           opencode-config: ${{ secrets.OPENCODE_CONFIG }}
           systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
           prompt: ${{ env.TASK_PROMPT }}
+          s3-backup: "true"
+          s3-bucket: ${{ vars.FRO_BOT_S3_BUCKET }}
+          aws-region: ${{ vars.FRO_BOT_S3_REGION }}
+          s3-prefix: ${{ vars.FRO_BOT_S3_PREFIX }}
+          s3-expected-bucket-owner: ${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
+          s3-sse-encryption: AES256
